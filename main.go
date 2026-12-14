@@ -11,6 +11,7 @@ import (
 
 	"llm.agent.proxy/internal/config"
 	"llm.agent.proxy/internal/server"
+	"llm.agent.proxy/internal/telemetry"
 )
 
 func main() {
@@ -21,6 +22,13 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	shutdown, err := telemetry.Init(context.Background(), "localhost:4317")
+	if err != nil {
+		log.Printf("telemetry disabled: %v", err) // Phoenix недоступен — не критично
+	} else {
+		defer shutdown(context.Background())
+	}
 
 	srv := server.NewServer(cfg)
 

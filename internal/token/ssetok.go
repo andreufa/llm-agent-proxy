@@ -28,6 +28,14 @@ type sseChunk struct {
 		Delta struct {
 			Content   string `json:"content"`
 			Reasoning string `json:"reasoning_content"`
+			ToolCalls []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
 		} `json:"delta"`
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -36,6 +44,12 @@ type sseChunk struct {
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
 	} `json:"usage"`
+}
+
+// ChunkSink получает каждый успешно разобранный чанк потока.
+// Sink'и вызываются в той же горутине, что и парсер, — синхронизация не нужна.
+type ChunkSink interface {
+	Feed(ch *sseChunk)
 }
 
 // CountSSE читает SSE-поток и считает токены отдачи.
@@ -47,7 +61,7 @@ type sseChunk struct {
 // Ошибки: io.ErrUnexpectedEOF — поток оборвался без [DONE] (Usage всё равно
 // возвращается), прочие — ошибки чтения. Поток не буферизуется сверх буфера
 // сканера, поэтому функцию можно вклеивать в tee при стриминге клиенту.
-func CountSSE(r io.Reader) (Usage, error) {
+func CountSSE(r io.Reader, sinks ...ChunkSink) (Usage, error) {
 	var (
 		u        Usage
 		usageSet bool
@@ -69,6 +83,9 @@ func CountSSE(r io.Reader) (Usage, error) {
 		var ch sseChunk
 		if err := json.Unmarshal([]byte(raw), &ch); err != nil {
 			return nil // битый чанк пропускаем, стрим не валим
+		}
+		for _, s := range sinks {
+			s.Feed(&ch)
 		}
 		u.Chunks++
 		for _, c := range ch.Choices {
