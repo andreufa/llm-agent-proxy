@@ -1,0 +1,10 @@
+{
+    "model": "deepseek-chat",
+    "stream": true,
+    "messages": [
+        {
+            "role": "user",
+            "content": "Напиши короткое стихотворение про прокси"
+        }
+    ]
+}
