@@ -14,12 +14,14 @@ import (
 // чанке (stream_options.include_usage=true), используются его числа и
 // Estimated=false. Иначе счёт приблизительный: 1 «токен» ≈ 4 байта UTF-8.
 type Usage struct {
-	PromptTokens     int
-	CompletionTokens int
-	TotalTokens      int
-	Estimated        bool
-	FinishReason     string
-	Chunks           int
+	PromptTokens          int
+	CompletionTokens      int
+	TotalTokens           int
+	PromptCacheHitTokens  int
+	PromptCacheMissTokens int
+	Estimated             bool
+	FinishReason          string
+	Chunks                int
 }
 
 // sseChunk — минимальная форма чанка, нужная для подсчёта.
@@ -40,9 +42,11 @@ type sseChunk struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens          int `json:"prompt_tokens"`
+		CompletionTokens      int `json:"completion_tokens"`
+		TotalTokens           int `json:"total_tokens"`
+		PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
+		PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
 	} `json:"usage"`
 }
 
@@ -98,6 +102,8 @@ func CountSSE(r io.Reader, sinks ...ChunkSink) (Usage, error) {
 			u.PromptTokens = ch.Usage.PromptTokens
 			u.CompletionTokens = ch.Usage.CompletionTokens
 			u.TotalTokens = ch.Usage.TotalTokens
+			u.PromptCacheHitTokens = ch.Usage.PromptCacheHitTokens
+			u.PromptCacheMissTokens = ch.Usage.PromptCacheMissTokens
 			usageSet = true
 		}
 		return nil

@@ -90,13 +90,12 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 				attribute.String("tool.call_id", tr.CallID),
 				attribute.String("tool.result", truncate(tr.Content, 4096)),
 			}
-			if name, ok := conv.toolName(tr.CallID); ok {
+			name, ok := conv.toolName(tr.CallID)
+			if ok {
 				attrs = append(attrs, attribute.String("tool.name", name))
-				if name == "tool_search" {
-					// пустой ответ на поиск = холостой ход модели
-					attrs = append(attrs, attribute.Bool("agent.tool_search.found", tr.Content != ""))
-				}
 			}
+			// Маркеры считаются по полному содержимому, а не по обрезке.
+			attrs = append(attrs, toolResultMarkers(name, tr.Content)...)
 			span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
 		}
 
@@ -232,10 +231,16 @@ func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration)
 			attribute.Int("llm.token_count.prompt", s.PromptTokens),
 			attribute.Int("llm.token_count.completion", s.CompletionTokens),
 			attribute.Int("llm.token_count.total", s.TotalTokens),
+			attribute.Int("llm.token_count.cache_hit", s.PromptCacheHitTokens),
+			attribute.Int("llm.token_count.cache_miss", s.PromptCacheMissTokens),
 			attribute.Bool("llm.token_count.estimated", s.Estimated),
 			attribute.String("llm.finish_reason", s.FinishReason),
 			attribute.Int("llm.chunks", s.Chunks),
 		)
+		if s.PromptTokens > 0 {
+			span.SetAttributes(attribute.Int("llm.token_count.cache_hit_pct",
+				s.PromptCacheHitTokens*100/s.PromptTokens))
+		}
 	case <-time.After(2 * time.Second):
 	}
 }

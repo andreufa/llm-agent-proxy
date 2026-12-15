@@ -7,8 +7,12 @@ import (
 	"encoding/json"
 	"sync"
 
+	"strings"
+
 	"go.opentelemetry.io/otel/trace"
 	"llm.agent.proxy/internal/token"
+
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // callInfo — что известно о прошлом вызове разговора: его SpanContext
@@ -148,4 +152,27 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// toolResultMarkers извлекает диагностические флаги из содержимого
+// tool-ответа. Проверка идёт по ПОЛНОМУ тексту — до обрезки,
+// потому что маркер валидации стоит в начале JSON, а вот schema
+// в feedback может вытеснить его за пределы 4 КБ.
+
+func toolResultMarkers(name, content string) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+
+	// Харнесс вернул validation feedback: модель сгенерировала
+	// невалидные аргументы, инструмент не исполнялся.
+	if strings.Contains(content, `"category":"invalid_input"`) ||
+		strings.Contains(content, `"category": "invalid_input"`) {
+		attrs = append(attrs, attribute.Bool("agent.tool_call_invalid", true))
+	}
+
+	// Пустой ответ на поиск инструмента — холостой ход.
+	if name == "tool_search" {
+		attrs = append(attrs, attribute.Bool("agent.tool_search.found", content != ""))
+	}
+
+	return attrs
 }
