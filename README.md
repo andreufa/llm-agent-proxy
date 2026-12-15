@@ -35,7 +35,7 @@ model = "deepseek-chat"
 
 - `session.id` — идентификатор разговора; Phoenix группирует трейсы на вкладке Sessions;
 - `agent.step` — номер хода ReAct-цикла;
-- `llm.model_name`, `llm.is_stream`, `llm.token_count.*`, `llm.finish_reason` — стандартные метрики хода.
+- `llm.model_name`, `llm.is_stream`, `llm.token_count.*` (в т.ч. `cache_hit`/`cache_miss`), `llm.finish_reason` — стандартные метрики хода.
 
 ### События инструментов
 
@@ -81,7 +81,9 @@ codewhale exec --provider proxy --model deepseek-chat "ваша задача"
 
 
 ## Структура
-internal/proxy/   — обработчик, стриминг, отмена апстрима
-internal/token/   — парсер SSE-потока и подсчёт токенов (CountSSE)
-internal/config/  — чтение конфигурации из .env
-middleware/       — логирование запросов (statusRecorder с поддержкой Flush)
+internal/proxy/      — обработчик, стриминг, отмена апстрима, склейка трейсов
+internal/token/      — парсер SSE-потока и подсчёт токенов (CountSSE)
+internal/config/     — чтение конфигурации из .env
+internal/middleware/ — логирование запросов (statusRecorder с поддержкой Flush)
+internal/server/     — HTTP-сервер и маршруты
+internal/telemetry/  — инициализация OpenTelemetry (OTLP → Phoenix)

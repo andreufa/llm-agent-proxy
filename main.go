@@ -23,7 +23,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	shutdown, err := telemetry.Init(context.Background(), "localhost:4317")
+	shutdown, err := telemetry.Init(context.Background(), cfg.PhoenixEndpoint)
 	if err != nil {
 		log.Printf("telemetry disabled: %v", err) // Phoenix недоступен — не критично
 	} else {

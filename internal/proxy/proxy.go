@@ -24,36 +24,50 @@ type streamStats struct {
 	ToolCalls []token.ToolCall
 }
 
+// chatRequest — разобранное тело запроса; парсится один раз за запрос.
+type chatRequest struct {
+	Model    string            `json:"model"`
+	Stream   bool              `json:"stream"`
+	Messages []json.RawMessage `json:"messages"`
+}
+
 var tracer = otel.Tracer("llm.agent.proxy")
 var conv = newCorrelator()
 
 func NewHandler(cfg *config.Config) http.HandlerFunc {
 	// Клиент живёт столько же, сколько сервер: пул соединений, keep-alive.
-	// Timeout НЕ ставим — стриминг может длиться минуты.
-	client := &http.Client{}
+	// Общий Timeout НЕ ставим — стриминг может длиться минуты; ограничиваем
+	// только ожидание заголовков апстрима.
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
+	client := &http.Client{Transport: transport}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now() // TTFT считаем от входа в хендлер, а не от апстрима
 		body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
 		if err != nil {
 			http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		defer r.Body.Close()
-		logRequest(body)
 
 		// cancel оборывает запрос к апстриму, если клиент отвалился —
 		// без него модель продолжила бы генерировать впустую.
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
+		// Один разбор тела: модель, флаг стрима и сообщения.
+		var req chatRequest
+		_ = json.Unmarshal(body, &req)
+		model := req.Model
+		if model == "" {
+			model = cfg.Model
+		}
+		log.Printf("request: model=%s stream=%v (%d bytes)", model, req.Stream, len(body))
+
 		// Склейка последовательных вызовов одного разговора: история
 		// следующего запроса содержит историю предыдущего, ищем префикс.
-		var req struct {
-			Messages []json.RawMessage `json:"messages"`
-		}
-		_ = json.Unmarshal(body, &req)
-
-		info, known := conv.findParent(req.Messages)
+		info, prefixLen, known := conv.findParent(req.Messages)
 		startCtx := reqCtx
 		if known {
 			// Продолжаем трейс прошлого вызова: все спаны лягут в одну ветку.
@@ -62,11 +76,10 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 
 		// Спан на весь запрос. Имена атрибутов — OpenInference,
 		// их Phoenix показывает в панели LLM-спанов.
-		stream := isStream(body)
 		ctx, span := tracer.Start(startCtx, "chat.completions",
 			trace.WithAttributes(
-				attribute.String("llm.model_name", cfg.Model),
-				attribute.Bool("llm.is_stream", stream),
+				attribute.String("llm.model_name", model),
+				attribute.Bool("llm.is_stream", req.Stream),
 			),
 		)
 		defer span.End()
@@ -84,22 +97,34 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
 		// Tool-ответы из истории: результат прошлого вызова приходит
 		// следующим ходом. Рисуем событие на текущем спане — оно попадёт
-		// в тот же трейс, что и исходный llm.tool_call.
-		for _, tr := range parseToolResponses(req.Messages) {
-			attrs := []attribute.KeyValue{
-				attribute.String("tool.call_id", tr.CallID),
-				attribute.String("tool.result", truncate(tr.Content, 4096)),
+		// в тот же трейс, что и исходный llm.tool_call. Только новые
+		// сообщения после найденного префикса; для нового корня — ничего.
+		if known {
+			for _, tr := range parseToolResponses(req.Messages[prefixLen:]) {
+				attrs := []attribute.KeyValue{
+					attribute.String("tool.call_id", tr.CallID),
+					attribute.String("tool.result", truncate(tr.Content, 4096)),
+				}
+				name, ok := conv.toolName(tr.CallID)
+				if ok {
+					attrs = append(attrs, attribute.String("tool.name", name))
+				}
+				// Маркеры считаются по полному содержимому, а не по обрезке.
+				markers := toolResultMarkers(name, tr.Content)
+				attrs = append(attrs, markers...)
+				span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
+				// Дублируем маркеры на спан: фильтры Phoenix работают
+				// по атрибутам спанов, а не событий.
+				if len(markers) > 0 {
+					span.SetAttributes(markers...)
+				}
 			}
-			name, ok := conv.toolName(tr.CallID)
-			if ok {
-				attrs = append(attrs, attribute.String("tool.name", name))
-			}
-			// Маркеры считаются по полному содержимому, а не по обрезке.
-			attrs = append(attrs, toolResultMarkers(name, tr.Content)...)
-			span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
 		}
 
 		upstreamURL := cfg.UpstreamURL + r.URL.Path
+		if r.URL.RawQuery != "" {
+			upstreamURL += "?" + r.URL.RawQuery
+		}
 		reqUp, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, bytes.NewReader(body))
 		if err != nil {
 			http.Error(w, "build request: "+err.Error(), http.StatusInternalServerError)
@@ -125,7 +150,7 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		copyHeaders(w.Header(), resp.Header)
 
 		if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-			streamResponse(ctx, w, resp, cancel)
+			streamResponse(ctx, w, resp, cancel, start)
 			return
 		}
 
@@ -138,15 +163,15 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 
 // streamResponse отдаёт SSE-поток агенту по мере поступления чанков.
 // cancel вызывается, если клиент ушёл — апстрим перестаёт генерировать.
-func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc) {
+func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time) {
 	span := trace.SpanFromContext(ctx)
 
 	w.WriteHeader(resp.StatusCode)
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		log.Printf("streaming not supported by ResponseWriter")
-		return
+	// Без Flusher ответ не пойдёт по SSE, но мы всё равно отдаём его целиком.
+	flusher, canFlush := w.(http.Flusher)
+	if !canFlush {
+		log.Printf("streaming not supported by ResponseWriter: flush disabled")
 	}
 
 	pr, pw := io.Pipe()
@@ -154,31 +179,41 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 	go func() {
 		collector := token.NewToolCallCollector()
 		usage, err := token.CountSSE(pr, collector)
+		// Читатель больше не нужен: закрываем, чтобы незакрытый писатель
+		// не заблокировал цикл, если апстрим шлёт байты после [DONE].
+		pr.Close()
 		log.Printf("tokens: prompt=%d completion=%d total=%d estimated=%v finish=%s chunks=%d tool_calls=%d err=%v",
 			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
 			usage.Estimated, usage.FinishReason, usage.Chunks, len(collector.Calls()), err)
 		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
 	}()
 
-	mw := io.MultiWriter(w, pw)
+	tee := io.MultiWriter(w, pw)
 	buf := make([]byte, 4096)
-	start := time.Now()
 	var ttft time.Duration
 
 	for {
 		n, err := resp.Body.Read(buf)
 		if n > 0 {
-			if _, werr := mw.Write(buf[:n]); werr != nil {
-				log.Printf("write to client: %v", werr)
-				cancel() // рвём апстрим — токены больше не сжигаем
-				pw.CloseWithError(werr)
-				applyUsage(span, statsCh, ttft)
-				return
+			if _, werr := tee.Write(buf[:n]); werr != nil {
+				if errors.Is(werr, io.ErrClosedPipe) {
+					// Анализ завершён: читатель пайпа закрыт. Продолжаем
+					// писать только клиенту, не блокируясь на пайпе.
+					tee = w
+				} else {
+					log.Printf("write to client: %v", werr)
+					cancel() // рвём апстрим — токены больше не сжигаем
+					pw.CloseWithError(werr)
+					applyUsage(span, statsCh, ttft)
+					return
+				}
 			}
 			if ttft == 0 {
 				ttft = time.Since(start)
 			}
-			flusher.Flush()
+			if canFlush {
+				flusher.Flush()
+			}
 		}
 		if err == io.EOF {
 			pw.Close() // корректное завершение
@@ -226,7 +261,6 @@ func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration)
 			}
 			span.SetAttributes(attribute.StringSlice("llm.tools.invoked", names))
 		}
-		// — конец вставки —
 		span.SetAttributes(
 			attribute.Int("llm.token_count.prompt", s.PromptTokens),
 			attribute.Int("llm.token_count.completion", s.CompletionTokens),
@@ -245,31 +279,33 @@ func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration)
 	}
 }
 
+// hopByHop — заголовки, описывающие само соединение; их нельзя пробрасывать насквозь.
+var hopByHop = map[string]bool{
+	"Connection":          true,
+	"Keep-Alive":          true,
+	"Proxy-Authenticate":  true,
+	"Proxy-Authorization": true,
+	"TE":                  true,
+	"Trailer":             true,
+	"Transfer-Encoding":   true,
+	"Upgrade":             true,
+}
+
 func copyHeaders(dst, src http.Header) {
 	for k, vv := range src {
+		if hopByHop[http.CanonicalHeaderKey(k)] {
+			continue
+		}
 		for _, v := range vv {
 			dst.Add(k, v)
 		}
 	}
-}
-
-// logRequest печатает модель и флаг стрима, не сваливая в лог весь промпт.
-func logRequest(body []byte) {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		log.Printf("request: %d bytes (не JSON)", len(body))
-		return
+	// Заголовки, перечисленные в Connection, тоже hop-by-hop.
+	for _, value := range src.Values("Connection") {
+		for _, name := range strings.Split(value, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				dst.Del(name)
+			}
+		}
 	}
-	model, _ := m["model"].(string)
-	stream, _ := m["stream"].(bool)
-	log.Printf("request: model=%s stream=%v (%d bytes)", model, stream, len(body))
-}
-
-func isStream(body []byte) bool {
-	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
-		return false
-	}
-	stream, _ := m["stream"].(bool)
-	return stream
 }

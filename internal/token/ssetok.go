@@ -94,6 +94,10 @@ func CountSSE(r io.Reader, sinks ...ChunkSink) (Usage, error) {
 		u.Chunks++
 		for _, c := range ch.Choices {
 			u.CompletionTokens += estimateTokens(c.Delta.Content) + estimateTokens(c.Delta.Reasoning)
+			// Вызовы инструментов тоже расходуют токены: имя + аргументы.
+			for _, tc := range c.Delta.ToolCalls {
+				u.CompletionTokens += estimateTokens(tc.Function.Name) + estimateTokens(tc.Function.Arguments)
+			}
 			if c.FinishReason != nil {
 				u.FinishReason = *c.FinishReason
 			}

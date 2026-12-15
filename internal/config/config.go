@@ -12,11 +12,12 @@ import (
 )
 
 type Config struct {
-	ListenAddr  string        // где слушаем
-	UpstreamURL string        // куда проксируем
-	APIKey      string        // ключ апстрима (для Ollama можно любой)
-	Model       string        // модель по умолчанию
-	Timeout     time.Duration // общий таймаут запроса к апстриму
+	ListenAddr            string        // где слушаем
+	UpstreamURL           string        // куда проксируем
+	APIKey                string        // ключ апстрима (для Ollama можно любой)
+	Model                 string        // модель по умолчанию
+	ResponseHeaderTimeout time.Duration // ожидание заголовков апстрима (стрим без общего таймаута)
+	PhoenixEndpoint       string        // OTLP-эндпоинт Phoenix
 }
 
 func Load() (*Config, error) {
@@ -25,11 +26,12 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		ListenAddr:  getEnv("LISTEN_ADDR", ":8080"),
-		UpstreamURL: getEnv("UPSTREAM_URL", "https://api.deepseek.com"),
-		APIKey:      os.Getenv("API_KEY"),
-		Model:       getEnv("MODEL", "deepseek-chat"),
-		Timeout:     10 * time.Minute, // генерация может быть долгой
+		ListenAddr:            getEnv("LISTEN_ADDR", ":8080"),
+		UpstreamURL:           getEnv("UPSTREAM_URL", "https://api.deepseek.com"),
+		APIKey:                os.Getenv("API_KEY"),
+		Model:                 getEnv("MODEL", "deepseek-chat"),
+		ResponseHeaderTimeout: 10 * time.Minute, // апстрим может долго думать до первых байт
+		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
 	}
 
 	if cfg.APIKey == "" {
@@ -39,6 +41,12 @@ func Load() (*Config, error) {
 	u, err := url.Parse(cfg.UpstreamURL)
 	if err != nil {
 		return nil, errors.New("UPSTREAM_URL не парсится: " + err.Error())
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, errors.New("UPSTREAM_URL: scheme должен быть http или https, сейчас: " + u.Scheme)
+	}
+	if u.Host == "" {
+		return nil, errors.New("UPSTREAM_URL: отсутствует host")
 	}
 	cfg.UpstreamURL = strings.TrimRight(u.String(), "/")
 

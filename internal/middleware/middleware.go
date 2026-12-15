@@ -33,6 +33,11 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+// Unwrap открывает доступ к реальному ResponseWriter для http.ResponseController.
+func (r *statusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 // Logging логирует каждый входящий запрос: метод, путь, статус, длительность, размер.
 func Logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

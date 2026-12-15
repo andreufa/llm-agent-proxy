@@ -5,14 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"sync"
-
 	"strings"
-
-	"go.opentelemetry.io/otel/trace"
-	"llm.agent.proxy/internal/token"
+	"sync"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+
+	"llm.agent.proxy/internal/token"
 )
 
 // callInfo — что известно о прошлом вызове разговора: его SpanContext
@@ -28,6 +28,7 @@ type callInfo struct {
 type correlator struct {
 	mu    sync.Mutex
 	calls map[string]callInfo // hash(messages) → информация о вызове
+	order []string            // порядок вставки ключей — для FIFO-вытеснения
 	names map[string]string   // tool_call_id → tool.name (для связки с ответами)
 	limit int
 }
@@ -64,15 +65,17 @@ func (c *correlator) toolName(callID string) (string, bool) {
 
 // findParent ищет самый длинный известный префикс истории (не глубже 6
 // сообщений назад — за один шаг агент добавляет пару сообщений).
-func (c *correlator) findParent(msgs []json.RawMessage) (callInfo, bool) {
+// Возвращает найденную информацию и длину префикса, чтобы вызывающий
+// понимал, какие сообщения новые.
+func (c *correlator) findParent(msgs []json.RawMessage) (callInfo, int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for k := len(msgs) - 1; k >= 1 && len(msgs)-k <= 6; k-- {
 		if info, ok := c.calls[hashMessages(msgs[:k])]; ok {
-			return info, true
+			return info, k, true
 		}
 	}
-	return callInfo{}, false
+	return callInfo{}, 0, false
 }
 
 // store запоминает вызов: полный хеш истории → SpanContext и session.
@@ -86,7 +89,16 @@ func (c *correlator) store(msgs []json.RawMessage, sc trace.SpanContext, session
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, exists := c.calls[key]; !exists {
+		c.order = append(c.order, key)
+	}
 	c.calls[key] = callInfo{parent: sc, session: session, step: step}
+	// FIFO: вытесняем старейшие разговоры, сохраняя свежие (не сброс целиком).
+	for len(c.calls) > c.limit {
+		old := c.order[0]
+		c.order = c.order[1:]
+		delete(c.calls, old)
+	}
 }
 
 // hashMessages — sha256 канонизированных сообщений. json.Compact убирает
@@ -147,11 +159,16 @@ func contentToString(raw json.RawMessage) string {
 }
 
 // truncate обрезает длинный результат, чтобы не раздувать спан.
+// Отступает до границы UTF-8-руны, чтобы не разрезать символ пополам.
 func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n] + "…"
+	cut := n
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }
 
 // toolResultMarkers извлекает диагностические флаги из содержимого
