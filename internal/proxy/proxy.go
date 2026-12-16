@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -43,16 +44,14 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 	client := &http.Client{Transport: transport}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now() // TTFT считаем от входа в хендлер, а не от апстрима
-		body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
+		start := time.Now()
+		body, err := io.ReadAll(io.LimitReader(r.Body, (10<<20)+1))
 		if err != nil {
 			http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		defer r.Body.Close()
 
-		// cancel оборывает запрос к апстриму, если клиент отвалился —
-		// без него модель продолжила бы генерировать впустую.
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
@@ -68,6 +67,9 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		// Склейка последовательных вызовов одного разговора: история
 		// следующего запроса содержит историю предыдущего, ищем префикс.
 		info, prefixLen, known := conv.findParent(req.Messages)
+		log.Printf("[prefix-check] session=%s step=%d known=%v prefixLen=%d parentSpanID=%s",
+			info.session, info.step+1, known, prefixLen, info.parent.SpanID().String())
+
 		startCtx := reqCtx
 		if known {
 			// Продолжаем трейс прошлого вызова: все спаны лягут в одну ветку.
@@ -95,6 +97,25 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			attribute.Int("agent.step", info.step+1),
 		)
 		conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
+		// Побайтовый дифф с телом прошлого запроса этой сессии:
+		// показывает, ГДЕ именно история перестала совпадать байт в байт.
+		d := diffBodies(sessionID, body)
+		if d.First {
+			log.Printf("[byte-diff] session=%s first request", sessionID)
+		} else {
+			log.Printf("[byte-diff] session=%s divergence_at=%d prev_len=%d context=%q",
+				sessionID, d.Diverged, d.PrevLen, d.Context)
+
+			span.SetAttributes(
+				attribute.Int("agent.prefix_divergence_at", d.Diverged),
+				attribute.Int("agent.prefix_prev_len", d.PrevLen),
+				attribute.String("agent.prefix_divergence_context", truncate(d.Context, 200)),
+			)
+			span.AddEvent("llm.prefix_divergence", trace.WithAttributes(
+				attribute.Int("offset", d.Diverged),
+				attribute.String("context", truncate(d.Context, 4096)),
+			))
+		}
 		// Tool-ответы из истории: результат прошлого вызова приходит
 		// следующим ходом. Рисуем событие на текущем спане — оно попадёт
 		// в тот же трейс, что и исходный llm.tool_call. Только новые
@@ -307,5 +328,64 @@ func copyHeaders(dst, src http.Header) {
 				dst.Del(name)
 			}
 		}
+	}
+}
+
+// firstDiffByte возвращает индекс первого различающегося байта.
+// Если тела совпали по всей длине короткого — возвращает длину короткого.
+func firstDiffByte(a, b []byte) int {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := 0; i < n; i++ {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
+// lastBodies — тело последнего запроса каждой сессии, чтобы следующий
+// ход можно было сравнить побайтово. Капа по размеру, чтобы карта не текла.
+var (
+	lastBodyMu sync.Mutex
+	lastBodies = map[string][]byte{}
+)
+
+// prefixDiff — результат побайтового сравнения с прошлым телом сессии.
+type prefixDiff struct {
+	First    bool   // это первый запрос сессии — сравнивать не с чем
+	Diverged int    // смещение первого различия
+	PrevLen  int    // длина прошлого тела
+	Context  string // кусок вокруг расхождения
+}
+
+func diffBodies(session string, body []byte) prefixDiff {
+	lastBodyMu.Lock()
+	prev, ok := lastBodies[session]
+	lastBodies[session] = body
+	if len(lastBodies) > 64 {
+		lastBodies = make(map[string][]byte)
+	}
+	lastBodyMu.Unlock()
+
+	if !ok {
+		return prefixDiff{First: true}
+	}
+
+	off := firstDiffByte(prev, body)
+	lo := off - 80
+	if lo < 0 {
+		lo = 0
+	}
+	hi := off + 120
+	if hi > len(body) {
+		hi = len(body)
+	}
+	return prefixDiff{
+		Diverged: off,
+		PrevLen:  len(prev),
+		Context:  string(body[lo:hi]),
 	}
 }

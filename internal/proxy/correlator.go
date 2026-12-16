@@ -15,6 +15,8 @@ import (
 	"llm.agent.proxy/internal/token"
 )
 
+const maxMessageChainLe = 25 // максимальная длина цепочки сообщений в которых ищется родитель
+
 // callInfo — что известно о прошлом вызове разговора: его SpanContext
 // (родитель для следующего) и session.id для Phoenix.
 type callInfo struct {
@@ -70,7 +72,7 @@ func (c *correlator) toolName(callID string) (string, bool) {
 func (c *correlator) findParent(msgs []json.RawMessage) (callInfo, int, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for k := len(msgs) - 1; k >= 1 && len(msgs)-k <= 6; k-- {
+	for k := len(msgs) - 1; k >= 1 && len(msgs)-k <= maxMessageChainLe; k-- {
 		if info, ok := c.calls[hashMessages(msgs[:k])]; ok {
 			return info, k, true
 		}
@@ -193,3 +195,4 @@ func toolResultMarkers(name, content string) []attribute.KeyValue {
 
 	return attrs
 }
+
