@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"log"
 	"sync"
 	"time"
 
@@ -18,43 +19,48 @@ var tracer = otel.Tracer("llm.agent.proxy")
 // аргументы которых похожи на потенциально проблемные пути (голый glob
 // или null-байт). Событие — на каждый подозрительный вызов, счётчик — на спан.
 func annotateSuspiciousToolCalls(span trace.Span, calls []token.ToolCall) {
-	suspectCount := 0
-	for _, tc := range calls {
-		var args map[string]any
-		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
-			continue // аргументы не JSON-объект — проверять нечего
-		}
-
-		// Пробуем найти типичные имена полей для путей.
-		for _, key := range []string{"path", "pattern", "glob", "file"} {
-			val, ok := args[key].(string)
-			if !ok || val == "" {
-				continue
-			}
-
-			isBare := IsBareGlob(val)
-			hasNull := HasNullByte(val)
-
-			if isBare || hasNull {
-				suspectCount++
-				reason := "bare_glob"
-				if !isBare {
-					reason = "null_byte"
-				}
-
-				span.AddEvent("proxy.tool_call.suspect", trace.WithAttributes(
-					attribute.String("tool.name", tc.Name),
-					attribute.String("field", key),
-					attribute.String("value", val),
-					attribute.String("reason", reason),
-				))
-			}
-		}
+	suspects := findSuspiciousArgs(calls)
+	for _, s := range suspects {
+		span.AddEvent("proxy.tool_call.suspect", trace.WithAttributes(
+			attribute.String("tool.name", s.ToolName),
+			attribute.String("field", s.Field),
+			attribute.String("value", s.Value),
+			attribute.String("reason", s.Reason),
+		))
 	}
 
 	// Итоговый счётчик для быстрой фильтрации в Phoenix.
-	if suspectCount > 0 {
-		span.SetAttributes(attribute.Int("proxy.suspect_tool_calls", suspectCount))
+	if len(suspects) > 0 {
+		span.SetAttributes(attribute.Int("proxy.suspect_tool_calls", len(suspects)))
+	}
+}
+
+// annotateNonStreamToolCalls разбирает не-стримовый ответ апстрима и
+// аннотирует его tool_calls так же, как стримовые.
+func annotateNonStreamToolCalls(span trace.Span, body []byte) {
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				ToolCalls []struct {
+					Function struct {
+						Name      string `json:"name"`
+						Arguments string `json:"arguments"`
+					} `json:"function"`
+				} `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return
+	}
+	var calls []token.ToolCall
+	for _, ch := range resp.Choices {
+		for _, tc := range ch.Message.ToolCalls {
+			calls = append(calls, token.ToolCall{Name: tc.Function.Name, Arguments: tc.Function.Arguments})
+		}
+	}
+	if len(calls) > 0 {
+		annotateSuspiciousToolCalls(span, calls)
 	}
 }
 
@@ -102,6 +108,7 @@ func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration)
 				s.PromptCacheHitTokens*100/s.PromptTokens))
 		}
 	case <-time.After(2 * time.Second):
+		log.Printf("applyUsage: timed out waiting for token stats — tool-call annotation skipped")
 	}
 }
 
@@ -162,4 +169,25 @@ func diffBodies(session string, body []byte) prefixDiff {
 		PrevLen:  len(prev),
 		Context:  string(body[lo:hi]),
 	}
+}
+
+// lastRawBody — тело предыдущего запроса (любой сессии). Диагностика:
+// показывает, что именно меняется между соседними ходами, когда findParent
+// упорно возвращает known=false. Сессия не важна — агент шлёт ходы подряд.
+var (
+	lastRawMu   sync.Mutex
+	lastRawBody []byte
+)
+
+// diffLastRequest сравнивает тело с телом предыдущего запроса. ok=false —
+// это первый запрос процесса, сравнивать не с чем.
+func diffLastRequest(body []byte) (prevLen, divergence int, ok bool) {
+	lastRawMu.Lock()
+	defer lastRawMu.Unlock()
+	prev := lastRawBody
+	lastRawBody = body
+	if prev == nil {
+		return 0, 0, false
+	}
+	return len(prev), firstDiffByte(prev, body), true
 }

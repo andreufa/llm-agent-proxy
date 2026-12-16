@@ -16,6 +16,7 @@ func NewServer(cfg *config.Config) *http.Server {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 	mux.Handle("POST /v1/chat/completions", proxy.NewHandler(cfg))
+	mux.Handle("GET /v1/models", proxy.NewPassthroughHandler(cfg))
 
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,

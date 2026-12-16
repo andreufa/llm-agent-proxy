@@ -32,13 +32,20 @@ type chatRequest struct {
 
 var conv = newCorrelator()
 
+// newUpstreamClient — общий http-клиент для проксирования. Общий Timeout
+// не ставим (стриминг может длиться минуты), ограничиваем только ожидание
+// заголовков апстрима.
+func newUpstreamClient(cfg *config.Config) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
+	return &http.Client{Transport: transport}
+}
+
 func NewHandler(cfg *config.Config) http.HandlerFunc {
 	// Клиент живёт столько же, сколько сервер: пул соединений, keep-alive.
 	// Общий Timeout НЕ ставим — стриминг может длиться минуты; ограничиваем
 	// только ожидание заголовков апстрима.
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
-	client := &http.Client{Transport: transport}
+	client := newUpstreamClient(cfg)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -60,6 +67,40 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			model = cfg.Model
 		}
 		log.Printf("request: model=%s stream=%v (%d bytes)", model, req.Stream, len(body))
+
+		// Диагностика: где текущий запрос расходится с предыдущим (любой сессии).
+		if prevLen, idx, ok := diffLastRequest(body); ok {
+			if idx >= len(body) || idx >= prevLen {
+				log.Printf("[xdiff] prefix identical prev=%d cur=%d (+%d bytes)", prevLen, len(body), len(body)-prevLen)
+			} else {
+				lo := idx - 80
+				if lo < 0 {
+					lo = 0
+				}
+				hi := idx + 120
+				if hi > len(body) {
+					hi = len(body)
+				}
+				log.Printf("[xdiff] divergence_at=%d prev=%d cur=%d ctx=%q", idx, prevLen, len(body), string(body[lo:hi]))
+			}
+		}
+
+		// Диагностика: какое сообщение расходится после канонизации.
+		if mi, prevRaw, curRaw, ok := diffCanonicalMessages(req.Messages); ok {
+			cp := canonicalMessage(prevRaw)
+			cc := canonicalMessage(curRaw)
+			off := firstDiffByte(cp, cc)
+			lo := off - 120
+			if lo < 0 {
+				lo = 0
+			}
+			hi := off + 180
+			if hi > len(cc) {
+				hi = len(cc)
+			}
+			log.Printf("[xdiff-msg] canonical divergence at message %d/%d\n  canon_prev=%s\n  canon_cur =%s\n  diff_ctx=%q",
+				mi, len(req.Messages), truncate(string(cp), 700), truncate(string(cc), 700), string(cc[lo:hi]))
+		}
 
 		// Склейка последовательных вызовов одного разговора: история
 		// следующего запроса содержит историю предыдущего, ищем префикс.
@@ -118,7 +159,10 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		// в тот же трейс, что и исходный llm.tool_call. Только новые
 		// сообщения после найденного префикса; для нового корня — ничего.
 		if known {
-			for _, tr := range parseToolResponses(req.Messages[prefixLen:]) {
+			newMsgs := req.Messages[prefixLen:]
+			callsByID := parseToolCallsByID(newMsgs)
+			var rejected []token.ToolCall
+			for _, tr := range parseToolResponses(newMsgs) {
 				attrs := []attribute.KeyValue{
 					attribute.String("tool.call_id", tr.CallID),
 					attribute.String("tool.result", truncate(tr.Content, 4096)),
@@ -136,6 +180,16 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 				if len(markers) > 0 {
 					span.SetAttributes(markers...)
 				}
+				// Отвергнутые аргументы: связываем ошибку инструмента
+				// с исходным вызовом и помечаем его подозрительным.
+				if hasInvalidInput(tr.Content) {
+					if tc, ok := callsByID[tr.CallID]; ok {
+						rejected = append(rejected, tc)
+					}
+				}
+			}
+			if len(rejected) > 0 {
+				annotateSuspiciousToolCalls(span, rejected)
 			}
 		}
 
@@ -173,8 +227,15 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		}
 
 		w.WriteHeader(resp.StatusCode)
-		if _, err := io.Copy(w, resp.Body); err != nil {
-			log.Printf("copy response: %v", err)
+		// Не-стрим: ответ целиком. Парсим tool_calls и аннотируем до отдачи.
+		respBody, err := io.ReadAll(resp.Body)
+		if err != nil {
+			log.Printf("read non-stream response: %v", err)
+			return
+		}
+		annotateNonStreamToolCalls(span, respBody)
+		if _, err := w.Write(respBody); err != nil {
+			log.Printf("write non-stream response: %v", err)
 		}
 	}
 }
@@ -240,7 +301,7 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
-				log.Printf("upstream stream aborted (client gone)")
+				log.Printf("client disconnected, stream stopped")
 			} else {
 				log.Printf("read upstream: %v", err)
 			}
