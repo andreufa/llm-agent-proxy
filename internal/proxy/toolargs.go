@@ -109,3 +109,61 @@ func findSuspiciousArgs(calls []token.ToolCall) []suspectArg {
 	}
 	return out
 }
+
+// fixArg — починка одного значения в аргументах инструмента.
+type fixArg struct {
+	Field    string
+	Original string
+	Fixed    string
+	Reason   string
+}
+
+// fixBareGlobs рекурсивно чинит голые glob-пути в JSON-значении.
+// Возвращает (возможно) изменённое значение и дописывает починки в fixes.
+func fixBareGlobs(v any, path string, fixes *[]fixArg) any {
+	switch x := v.(type) {
+	case string:
+		if x != "" && globFields[baseField(path)] && IsBareGlob(x) {
+			fixed := "./" + x
+			*fixes = append(*fixes, fixArg{Field: path, Original: x, Fixed: fixed, Reason: "bare_glob"})
+			return fixed
+		}
+		return x
+	case []any:
+		for i, e := range x {
+			x[i] = fixBareGlobs(e, path+"["+strconv.Itoa(i)+"]", fixes)
+		}
+		return x
+	case map[string]any:
+		for k, e := range x {
+			child := k
+			if path != "" {
+				child = path + "." + k
+			}
+			x[k] = fixBareGlobs(e, child, fixes)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
+// fixBareGlobArgs чинит голые glob в JSON-строке аргументов инструмента.
+// Если чинить нечего, возвращает исходную строку байт в байт — здоровые
+// аргументы не пере-сериализуются, чтобы не менять их формат.
+func fixBareGlobArgs(argsJSON string) (string, []fixArg) {
+	var v any
+	if err := json.Unmarshal([]byte(argsJSON), &v); err != nil {
+		return argsJSON, nil // не JSON — чинить нечего
+	}
+	var fixes []fixArg
+	v = fixBareGlobs(v, "", &fixes)
+	if len(fixes) == 0 {
+		return argsJSON, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return argsJSON, nil
+	}
+	return string(b), fixes
+}

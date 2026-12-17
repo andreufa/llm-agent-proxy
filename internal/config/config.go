@@ -19,6 +19,7 @@ type Config struct {
 	ResponseHeaderTimeout time.Duration // ожидание заголовков апстрима (стрим без общего таймаута)
 	PhoenixEndpoint       string        // OTLP-эндпоинт Phoenix
 	TraceIDFile           string
+	FixBareGlob           bool // чинить голые glob-пути в tool_calls до отдачи агенту
 }
 
 func Load() (*Config, error) {
@@ -34,6 +35,7 @@ func Load() (*Config, error) {
 		ResponseHeaderTimeout: 10 * time.Minute, // апстрим может долго думать до первых байт
 		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
 		TraceIDFile:           getEnv("TRACE_ID_FILE", "./check_trace/last_trace_id.txt"),
+		FixBareGlob:           getBoolEnv("FIX_BARE_GLOB", true),
 	}
 
 	if cfg.APIKey == "" {
@@ -60,4 +62,19 @@ func getEnv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// getBoolEnv читает флаг из окружения. Пусто/не задано — значение по
+// умолчанию. Явные ложные значения (off/0/false/no) выключают флаг.
+func getBoolEnv(key string, def bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "false", "off", "no":
+		return false
+	default:
+		return true
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -229,18 +230,20 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		copyHeaders(w.Header(), resp.Header)
 
 		if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-			streamResponse(ctx, w, resp, cancel, start)
+			streamResponse(ctx, w, resp, cancel, start, cfg.FixBareGlob)
 			return
 		}
 
-		w.WriteHeader(resp.StatusCode)
-		// Не-стрим: ответ целиком. Парсим tool_calls и аннотируем до отдачи.
+		// Не-стрим: ответ целиком. Читаем до отдачи заголовков, чтобы
+		// починка не разошлась с Content-Length.
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
 			log.Printf("read non-stream response: %v", err)
 			return
 		}
-		annotateNonStreamToolCalls(span, respBody)
+		respBody = fixNonStreamToolCalls(span, respBody, cfg.FixBareGlob)
+		w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
+		w.WriteHeader(resp.StatusCode)
 		if _, err := w.Write(respBody); err != nil {
 			log.Printf("write non-stream response: %v", err)
 		}
@@ -249,9 +252,12 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 
 // streamResponse отдаёт SSE-поток агенту по мере поступления чанков.
 // cancel вызывается, если клиент ушёл — апстрим перестаёт генерировать.
-func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time) {
+func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time, fixBareGlob bool) {
 	span := trace.SpanFromContext(ctx)
 
+	// Стрим может менять длину (починка tool_calls), поэтому Content-Length
+	// от апстрима непригоден — отдаём chunked, как и положено SSE.
+	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 
 	// Без Flusher ответ не пойдёт по SSE, но мы всё равно отдаём его целиком.
@@ -274,49 +280,28 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
 	}()
 
-	tee := io.MultiWriter(w, pw)
-	buf := make([]byte, 4096)
-	var ttft time.Duration
+	// stats (pw) получает исходный поток — токены и событие llm.tool_call
+	// отражают то, что реально сгенерила модель. client (w) получает поток
+	// с починенными голыми glob в tool_calls.
+	fixer := newSSEFixer(w, pw, flusher, span, fixBareGlob, start)
+	ttft, err := fixer.Run(resp.Body)
 
-	for {
-		n, err := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := tee.Write(buf[:n]); werr != nil {
-				if errors.Is(werr, io.ErrClosedPipe) {
-					// Анализ завершён: читатель пайпа закрыт. Продолжаем
-					// писать только клиенту, не блокируясь на пайпе.
-					tee = w
-				} else {
-					log.Printf("write to client: %v", werr)
-					cancel() // рвём апстрим — токены больше не сжигаем
-					pw.CloseWithError(werr)
-					applyUsage(span, statsCh, ttft)
-					return
-				}
-			}
-			if ttft == 0 {
-				ttft = time.Since(start)
-			}
-			if canFlush {
-				flusher.Flush()
-			}
+	if err != nil {
+		if errors.Is(err, errClientWrite) {
+			log.Printf("write to client: %v", err)
+			cancel() // рвём апстрим — токены больше не сжигаем
+		} else if errors.Is(err, context.Canceled) {
+			log.Printf("client disconnected, stream stopped")
+		} else {
+			log.Printf("read upstream: %v", err)
 		}
-		if err == io.EOF {
-			pw.Close() // корректное завершение
-			applyUsage(span, statsCh, ttft)
-			return
-		}
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				log.Printf("client disconnected, stream stopped")
-			} else {
-				log.Printf("read upstream: %v", err)
-			}
-			pw.CloseWithError(err)
-			applyUsage(span, statsCh, ttft)
-			return
-		}
+		pw.CloseWithError(err)
+		applyUsage(span, statsCh, ttft)
+		return
 	}
+
+	pw.Close() // корректное завершение
+	applyUsage(span, statsCh, ttft)
 }
 
 // hopByHop — заголовки, описывающие само соединение; их нельзя пробрасывать насквозь.
