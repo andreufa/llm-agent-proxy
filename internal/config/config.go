@@ -18,6 +18,7 @@ type Config struct {
 	Model                 string        // модель по умолчанию
 	ResponseHeaderTimeout time.Duration // ожидание заголовков апстрима (стрим без общего таймаута)
 	PhoenixEndpoint       string        // OTLP-эндпоинт Phoenix
+	TraceIDFile           string
 }
 
 func Load() (*Config, error) {
@@ -32,6 +33,7 @@ func Load() (*Config, error) {
 		Model:                 getEnv("MODEL", "deepseek-chat"),
 		ResponseHeaderTimeout: 10 * time.Minute, // апстрим может долго думать до первых байт
 		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
+		TraceIDFile:           getEnv("TRACE_ID_FILE", "./check_trace/last_trace_id.txt"),
 	}
 
 	if cfg.APIKey == "" {

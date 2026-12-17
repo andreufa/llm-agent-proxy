@@ -123,6 +123,9 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			),
 		)
 		defer span.End()
+		if sc := span.SpanContext(); sc.HasTraceID() {
+			_ = os.WriteFile(cfg.TraceIDFile, byte(sc.TraceID().String()), 0644)
+		}
 
 		// session.id: у корня — свой trace id, у детей — унаследованный.
 		// Phoenix сгруппирует все трейсы разговора на вкладке Sessions.
