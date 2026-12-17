@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -124,7 +125,10 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		)
 		defer span.End()
 		if sc := span.SpanContext(); sc.HasTraceID() {
-			_ = os.WriteFile(cfg.TraceIDFile, byte(sc.TraceID().String()), 0644)
+			traceID := sc.TraceID().String()
+			if err := os.WriteFile(cfg.TraceIDFile, []byte(traceID), 0644); err != nil {
+				log.Printf("failed to write trace_id to %s: %v", cfg.TraceIDFile, err)
+			}
 		}
 
 		// session.id: у корня — свой trace id, у детей — унаследованный.

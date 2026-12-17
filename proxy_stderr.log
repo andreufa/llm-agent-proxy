@@ -1,0 +1,13 @@
+2026/12/17 11:15:22 proxy listening on :8080 -> https://api.deepseek.com (model: deepseek-v4-pro)
+2026/12/17 11:15:26 request: model=deepseek-v4-pro stream=true (44446 bytes)
+2026/12/17 11:15:26 [prefix-check] session= step=1 known=false prefixLen=0 parentSpanID=0000000000000000
+2026/12/17 11:15:26 [byte-diff] session=918fac96dfb27878933f2a43f9643e42 first request
+2026/12/17 11:15:30 tokens: prompt=10875 completion=195 total=11070 estimated=false finish=tool_calls chunks=140 tool_calls=1 err=<nil>
+2026/12/17 11:15:30 client disconnected, stream stopped
+2026/12/17 11:15:30 POST /v1/chat/completions -> 200 (44877 bytes, 3.9275951s)
+2026/12/17 11:15:30 request: model=deepseek-v4-pro stream=true (46869 bytes)
+2026/12/17 11:15:30 [xdiff] divergence_at=18855 prev=44446 cur=46869 ctx="ks.\\n\\n</system-reminder>\\n</codewhale:runtime_event>\\n<turn_meta_unchanged />\"},{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"The user asks: \\\"How many packages are in this project?\\\" This is"
+2026/12/17 11:15:30 [prefix-check] session=918fac96dfb27878933f2a43f9643e42 step=2 known=true prefixLen=4 parentSpanID=26b6a6669fd3537e
+2026/12/17 11:15:30 [byte-diff] session=918fac96dfb27878933f2a43f9643e42 divergence_at=18855 prev_len=44446 context="ks.\\n\\n</system-reminder>\\n</codewhale:runtime_event>\\n<turn_meta_unchanged />\"},{\"role\":\"assistant\",\"content\":\"\",\"reasoning_content\":\"The user asks: \\\"How many packages are in this project?\\\" This is"
+2026/12/17 11:15:33 tokens: prompt=11461 completion=125 total=11586 estimated=false finish=stop chunks=126 tool_calls=0 err=<nil>
+2026/12/17 11:15:33 POST /v1/chat/completions -> 200 (39916 bytes, 2.4377786s)
