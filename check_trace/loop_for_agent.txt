@@ -19,7 +19,9 @@ LOOP (max 5 iterations, stop early when GOAL is reached):
 4. Run the judge:
    powershell -NoProfile -ExecutionPolicy Bypass -File check_trace\check_trace.ps1
 5. If it exits 0 and prints OK — report "GOAL ACHIEVED" and STOP.
-6. If it FAILs — treat the validator output as the only source of truth.
+6. Spans from a single CodeWhale session must reside within the same trace; ensure that 
+   the validator checks for this, and strengthen both the validator and the proxy if necessary — but do not relax any checks.
+7. If it FAILs — treat the validator output as the only source of truth.
    Locate the defect in the Go code under internal/, fix the ROOT CAUSE
    (not the symptom), then go to step 1.
 

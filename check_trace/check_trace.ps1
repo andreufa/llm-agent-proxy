@@ -61,5 +61,47 @@ if ($bad.Count -gt 0) {
     exit 1
 }
 
+# --- Session coherence: one CodeWhale session must live in one trace. ---
+# The proxy stamps every span with session.id = the trace id of the root turn.
+# If the proxy loses the parent span context between turns, later turns open a
+# NEW trace but keep the OLD session.id — the session scatters across traces.
+$sessionIds = @($spans | ForEach-Object { $_.attributes.'session.id' } |
+    Where-Object { -not [string]::IsNullOrEmpty($_) } | Sort-Object -Unique)
+
+if ($sessionIds.Count -gt 1) {
+    Write-Host "FAIL: $($sessionIds.Count) distinct session.id values inside trace $traceId - spans of several sessions mixed"
+    exit 1
+}
+
+$sessionId = $null
+if ($sessionIds.Count -eq 1) {
+    $sessionId = $sessionIds[0]
+
+    # Invariant: a correctly correlated session keeps every span in its root
+    # trace, so session.id must equal the trace id under test.
+    if ($sessionId -ne $traceId) {
+        Write-Host "FAIL: spans of session $sessionId ended up in trace $traceId - session spans scattered across traces"
+        exit 1
+    }
+
+    # Direct check: no span of this session may live in any other trace.
+    try {
+        $allResponse = Invoke-RestMethod -Uri "$PhoenixUrl/v1/projects/$Project/spans?limit=1000" -Method Get
+    } catch {
+        Write-Host "FAIL: could not list project spans to check for scattered spans ($_)"
+        exit 1
+    }
+    $stray = @($allResponse.data | Where-Object {
+        $_.attributes.'session.id' -eq $sessionId -and $_.context.trace_id -ne $traceId
+    })
+    if ($stray.Count -gt 0) {
+        Write-Host "FAIL: session $sessionId has $($stray.Count) span(s) outside trace ${traceId}:"
+        $stray | ForEach-Object {
+            Write-Host ("  trace={0} span={1} name={2} step={3}" -f $_.context.trace_id, $_.context.span_id, $_.name, $_.attributes.'agent.step')
+        }
+        exit 1
+    }
+}
+
 Write-Host "OK: $(@($spans).Count) spans, all parents intact"
 exit 0
