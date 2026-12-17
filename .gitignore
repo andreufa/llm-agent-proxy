@@ -1,3 +1,4 @@
 .env
 .exe
+.log
 trace-correlation.md
