@@ -12,14 +12,52 @@ import (
 )
 
 type Config struct {
-	ListenAddr            string        // где слушаем
-	UpstreamURL           string        // куда проксируем
-	APIKey                string        // ключ апстрима (для Ollama можно любой)
-	Model                 string        // модель по умолчанию
-	ResponseHeaderTimeout time.Duration // ожидание заголовков апстрима (стрим без общего таймаута)
-	PhoenixEndpoint       string        // OTLP-эндпоинт Phoenix
-	TraceIDFile           string
-	FixBareGlob           bool // чинить голые glob-пути в tool_calls до отдачи агенту
+	// ListenAddr — адрес и порт, на котором прокси принимает запросы.
+	ListenAddr string
+
+	// UpstreamURL — базовый URL апстрим‑провайдера (DeepSeek, Ollama и т.п.).
+	// Сюда прокси перенаправляет запросы к LLM. Для Ollama обычно
+	// http://localhost:11434; для DeepSeek — https://api.deepseek.com.
+	UpstreamURL string
+
+	// APIKey — ключ доступа к апстрим‑LLM. Обязателен для запуска.
+	// В случае с локальным Ollama можно указать любую непустую строку —
+	// Ollama её не проверяет, но прокси требует наличие ключа.
+	APIKey string
+
+	// Model — имя модели по умолчанию, если клиент не передаёт её явно.
+	// Полезно для унификации тестов и eval‑прогонов через promptfoo,
+	// чтобы все запросы шли через одну и ту же модель.
+	Model string
+
+	// ResponseHeaderTimeout — таймаут ожидания заголовков ответа от апстрима.
+	// Важен для стриминга: он ограничивает только время до начала потока токенов,
+	// но не прерывает сам стриминг. Это позволяет корректно обрабатывать
+	// долгие генерации без преждевременного разрыва соединения.
+	ResponseHeaderTimeout time.Duration
+
+	// PhoenixEndpoint — адрес OTLP‑коллектора Phoenix для экспорта OpenTelemetry.
+	// Формат: host:port, например localhost:4317. Если не указан, телеметрия
+	// не отправляется, но прокси продолжает работать. В Phoenix это поле
+	// используется для группировки трейсов и анализа ReAct‑циклов.
+	PhoenixEndpoint string
+
+	// TraceIDFile — путь к файлу, куда прокси пишет trace_id корневого спана
+	// после каждого запроса. Нужен для скриптов валидации (check_trace.ps1),
+	// которые читают этот ID и проверяют дерево спанов в Phoenix.
+	TraceIDFile string
+
+	// FixBareGlob — включает/отключает автоматическую починку «голых» glob‑путей
+	// в tool_calls (например, *.js → ./*.js). Критично для агентов, которые
+	// генерируют пути без явных префиксов: без этой правки инструменты
+	// (grep_files, find_files и т.п.) могут не найти файлы.
+	FixBareGlob bool
+
+	// ProxyAPIKey — внутренний ключ для проверки авторизации клиентов (Bearer).
+	// Если задан, прокси отклоняет запросы без корректного Authorization: Bearer <key>.
+	// Это защищает от случайного использования прокси из других машин в сети
+	// и от несанкционированного расхода токенов апстрима.
+	ProxyAPIKey string
 }
 
 func Load() (*Config, error) {
@@ -36,6 +74,7 @@ func Load() (*Config, error) {
 		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
 		TraceIDFile:           getEnv("TRACE_ID_FILE", "./check_trace/last_trace_id.txt"),
 		FixBareGlob:           getBoolEnv("FIX_BARE_GLOB", true),
+		ProxyAPIKey:           getEnv("PROXY_API_KEY", ""),
 	}
 
 	if cfg.APIKey == "" {

@@ -128,23 +128,32 @@
 Ожидание: в стриме у `grep_files` аргументы `{"include":["./*.js"],"pattern":"TODO"}` — голый `*.js` стал `./*.js`. С `FIX_BARE_GLOB=off` вернётся исходный `*.js`.
 
 ## Запуск
+Требуется Go 1.27+. Настройки — в .env (см. .env.example):
 
-Нужен Go 1.27+. Настройки читаются из `.env` (см. `.env.example`):
+env
+LISTEN_ADDR=127.0.0.1:8080
+UPSTREAM_URL=https://api.deepseek.com
+API_KEY=sk-...                 # обязателен
+MODEL=deepseek-chat
+PROXY_API_KEY=proxy-local      # ключ для клиентов; пусто = без проверки
+PHOENIX_ENDPOINT=localhost:4317
+FIX_BARE_GLOB=on
+API_KEY обязателен. Для Ollama: UPSTREAM_URL=http://localhost:11434, API_KEY — любая строка.
 
-```text
-LISTEN_ADDR=:8080                       # где слушаем (по умолчанию :8080; для безопасности укажите 127.0.0.1:8080)
-UPSTREAM_URL=https://api.deepseek.com   # куда проксируем
-API_KEY=sk-...                          # ключ апстрима (обязателен)
-MODEL=deepseek-chat                     # модель по умолчанию
-PHOENIX_ENDPOINT=localhost:4317         # OTLP-эндпоинт Phoenix (необязателен)
-FIX_BARE_GLOB=on                        # чинить голые glob в tool_calls (on/off, по умолчанию on)
-```
-
-`API_KEY` обязателен — без него прокси не стартует. Для локальной Ollama `UPSTREAM_URL=http://localhost:11434`, а `API_KEY` можно вписать любую строку.
-
-```powershell
+powershell
 go run .
-```
+⚠️ После изменения .env обязательно перезапустите прокси.
+
+## Авторизация
+Прокси проверяет Authorization: Bearer <PROXY_API_KEY> на всех запросах, кроме /health.
+
+Codewhale (~/.codewhale/config.toml):
+
+toml
+[providers.proxy]
+kind = "openai-compatible"
+base_url = "http://localhost:8080/v1"
+api_key = "proxy-local"
 
 ### Запуск Phoenix
 
