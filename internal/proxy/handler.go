@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"llm.agent.proxy/internal/config"
+	"llm.agent.proxy/internal/diag"
 	"llm.agent.proxy/internal/token"
 )
 
@@ -45,8 +46,6 @@ func newUpstreamClient(cfg *config.Config) *http.Client {
 
 func NewHandler(cfg *config.Config) http.HandlerFunc {
 	// Клиент живёт столько же, сколько сервер: пул соединений, keep-alive.
-	// Общий Timeout НЕ ставим — стриминг может длиться минуты; ограничиваем
-	// только ожидание заголовков апстрима.
 	client := newUpstreamClient(cfg)
 
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -61,9 +60,14 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		// Один разбор тела: модель, флаг стрима и сообщения.
+		// ОДИН разбор тела: теперь с явной обработкой ошибки.
 		var req chatRequest
-		_ = json.Unmarshal(body, &req)
+		if err := json.Unmarshal(body, &req); err != nil {
+			log.Printf("json unmarshal error: %v, body size=%d bytes", err, len(body))
+			http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+
 		model := req.Model
 		if model == "" {
 			model = cfg.Model
@@ -71,53 +75,24 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		log.Printf("request: model=%s stream=%v (%d bytes)", model, req.Stream, len(body))
 
 		// Диагностика: где текущий запрос расходится с предыдущим (любой сессии).
-		if prevLen, idx, ok := diffLastRequest(body); ok {
-			if idx >= len(body) || idx >= prevLen {
-				log.Printf("[xdiff] prefix identical prev=%d cur=%d (+%d bytes)", prevLen, len(body), len(body)-prevLen)
-			} else {
-				lo := idx - 80
-				if lo < 0 {
-					lo = 0
-				}
-				hi := idx + 120
-				if hi > len(body) {
-					hi = len(body)
-				}
-				log.Printf("[xdiff] divergence_at=%d prev=%d cur=%d ctx=%q", idx, prevLen, len(body), string(body[lo:hi]))
-			}
+		if prevLen, idx, ok := diag.DiffLastRequest(body); ok {
+			diag.LogXDiff(prevLen, idx, len(body), diag.ContextAround(body, idx))
 		}
 
 		// Диагностика: какое сообщение расходится после канонизации.
 		if mi, prevRaw, curRaw, ok := diffCanonicalMessages(req.Messages); ok {
-			cp := canonicalMessage(prevRaw)
-			cc := canonicalMessage(curRaw)
-			off := firstDiffByte(cp, cc)
-			lo := off - 120
-			if lo < 0 {
-				lo = 0
-			}
-			hi := off + 180
-			if hi > len(cc) {
-				hi = len(cc)
-			}
-			log.Printf("[xdiff-msg] canonical divergence at message %d/%d\n  canon_prev=%s\n  canon_cur =%s\n  diff_ctx=%q",
-				mi, len(req.Messages), truncate(string(cp), 700), truncate(string(cc), 700), string(cc[lo:hi]))
+			diag.LogCanonicalDiff(mi, len(req.Messages), canonicalMessage(prevRaw), canonicalMessage(curRaw))
 		}
 
 		// Склейка последовательных вызовов одного разговора: история
-		// следующего запроса содержит историю предыдущего, ищем префикс.
 		info, prefixLen, known := conv.findParent(req.Messages)
-		log.Printf("[prefix-check] session=%s step=%d known=%v prefixLen=%d parentSpanID=%s",
-			info.session, info.step+1, known, prefixLen, info.parent.SpanID().String())
+		diag.LogPrefixCheck(info.session, info.step+1, known, prefixLen, info.parent.SpanID().String())
 
 		startCtx := reqCtx
 		if known {
-			// Продолжаем трейс прошлого вызова: все спаны лягут в одну ветку.
 			startCtx = trace.ContextWithSpanContext(reqCtx, info.parent)
 		}
 
-		// Спан на весь запрос. Имена атрибутов — OpenInference,
-		// их Phoenix показывает в панели LLM-спанов.
 		ctx, span := tracer.Start(startCtx, "chat.completions",
 			trace.WithAttributes(
 				attribute.String("llm.model_name", model),
@@ -125,6 +100,7 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			),
 		)
 		defer span.End()
+
 		if sc := span.SpanContext(); sc.HasTraceID() {
 			traceID := sc.TraceID().String()
 			if err := os.WriteFile(cfg.TraceIDFile, []byte(traceID), 0644); err != nil {
@@ -132,8 +108,6 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			}
 		}
 
-		// session.id: у корня — свой trace id, у детей — унаследованный.
-		// Phoenix сгруппирует все трейсы разговора на вкладке Sessions.
 		sessionID := info.session
 		if sessionID == "" {
 			sessionID = span.SpanContext().TraceID().String()
@@ -143,68 +117,31 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			attribute.Int("agent.step", info.step+1),
 		)
 		conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
-		// Побайтовый дифф с телом прошлого запроса этой сессии:
-		// показывает, ГДЕ именно история перестала совпадать байт в байт.
-		d := diffBodies(sessionID, body)
-		if d.First {
-			log.Printf("[byte-diff] session=%s first request", sessionID)
-		} else {
-			log.Printf("[byte-diff] session=%s divergence_at=%d prev_len=%d context=%q",
-				sessionID, d.Diverged, d.PrevLen, d.Context)
 
+		d := diag.DiffBodies(sessionID, body)
+		diag.LogByteDiff(sessionID, d.First, d.Diverged, d.PrevLen, d.Context)
+		if !d.First {
 			span.SetAttributes(
 				attribute.Int("agent.prefix_divergence_at", d.Diverged),
 				attribute.Int("agent.prefix_prev_len", d.PrevLen),
-				attribute.String("agent.prefix_divergence_context", truncate(d.Context, 200)),
+				attribute.String("agent.prefix_divergence_context", diag.Truncate(d.Context, 200)),
 			)
 			span.AddEvent("llm.prefix_divergence", trace.WithAttributes(
 				attribute.Int("offset", d.Diverged),
-				attribute.String("context", truncate(d.Context, 4096)),
+				attribute.String("context", diag.Truncate(d.Context, 4096)),
 			))
 		}
-		// Tool-ответы из истории: результат прошлого вызова приходит
-		// следующим ходом. Рисуем событие на текущем спане — оно попадёт
-		// в тот же трейс, что и исходный llm.tool_call. Только новые
-		// сообщения после найденного префикса; для нового корня — ничего.
+
+		// Tool-ответы из истории: аннотации вынесены в annotateToolResults.
 		if known {
-			newMsgs := req.Messages[prefixLen:]
-			callsByID := parseToolCallsByID(newMsgs)
-			var rejected []token.ToolCall
-			for _, tr := range parseToolResponses(newMsgs) {
-				attrs := []attribute.KeyValue{
-					attribute.String("tool.call_id", tr.CallID),
-					attribute.String("tool.result", truncate(tr.Content, 4096)),
-				}
-				name, ok := conv.toolName(tr.CallID)
-				if ok {
-					attrs = append(attrs, attribute.String("tool.name", name))
-				}
-				// Маркеры считаются по полному содержимому, а не по обрезке.
-				markers := toolResultMarkers(name, tr.Content)
-				attrs = append(attrs, markers...)
-				span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
-				// Дублируем маркеры на спан: фильтры Phoenix работают
-				// по атрибутам спанов, а не событий.
-				if len(markers) > 0 {
-					span.SetAttributes(markers...)
-				}
-				// Отвергнутые аргументы: связываем ошибку инструмента
-				// с исходным вызовом и помечаем его подозрительным.
-				if hasInvalidInput(tr.Content) {
-					if tc, ok := callsByID[tr.CallID]; ok {
-						rejected = append(rejected, tc)
-					}
-				}
-			}
-			if len(rejected) > 0 {
-				annotateSuspiciousToolCalls(span, rejected)
-			}
+			annotateToolResults(span, req.Messages[prefixLen:], conv)
 		}
 
 		upstreamURL := cfg.UpstreamURL + r.URL.Path
 		if r.URL.RawQuery != "" {
 			upstreamURL += "?" + r.URL.RawQuery
 		}
+
 		reqUp, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, bytes.NewReader(body))
 		if err != nil {
 			http.Error(w, "build request: "+err.Error(), http.StatusInternalServerError)
@@ -234,8 +171,6 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
-		// Не-стрим: ответ целиком. Читаем до отдачи заголовков, чтобы
-		// починка не разошлась с Content-Length.
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
 			log.Printf("read non-stream response: %v", err)
@@ -250,17 +185,49 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 	}
 }
 
+// annotateToolResults аннотирует спан событиями llm.tool_result и маркерами
+func annotateToolResults(span trace.Span, msgs []json.RawMessage, conv *correlator) {
+	callsByID := parseToolCallsByID(msgs)
+	var rejected []token.ToolCall
+
+	for _, tr := range parseToolResponses(msgs) {
+		attrs := []attribute.KeyValue{
+			attribute.String("tool.call_id", tr.CallID),
+			attribute.String("tool.result", diag.Truncate(tr.Content, 4096)),
+		}
+		name, ok := conv.toolName(tr.CallID)
+		if ok {
+			attrs = append(attrs, attribute.String("tool.name", name))
+		}
+
+		markers := toolResultMarkers(name, tr.Content)
+		attrs = append(attrs, markers...)
+
+		span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
+
+		if len(markers) > 0 {
+			span.SetAttributes(markers...)
+		}
+
+		if hasInvalidInput(tr.Content) {
+			if tc, ok := callsByID[tr.CallID]; ok {
+				rejected = append(rejected, tc)
+			}
+		}
+	}
+
+	if len(rejected) > 0 {
+		annotateSuspiciousToolCalls(span, rejected)
+	}
+}
+
 // streamResponse отдаёт SSE-поток агенту по мере поступления чанков.
-// cancel вызывается, если клиент ушёл — апстрим перестаёт генерировать.
 func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time, fixBareGlob bool) {
 	span := trace.SpanFromContext(ctx)
 
-	// Стрим может менять длину (починка tool_calls), поэтому Content-Length
-	// от апстрима непригоден — отдаём chunked, как и положено SSE.
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 
-	// Без Flusher ответ не пойдёт по SSE, но мы всё равно отдаём его целиком.
 	flusher, canFlush := w.(http.Flusher)
 	if !canFlush {
 		log.Printf("streaming not supported by ResponseWriter: flush disabled")
@@ -271,8 +238,6 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 	go func() {
 		collector := token.NewToolCallCollector()
 		usage, err := token.CountSSE(pr, collector)
-		// Читатель больше не нужен: закрываем, чтобы незакрытый писатель
-		// не заблокировал цикл, если апстрим шлёт байты после [DONE].
 		pr.Close()
 		log.Printf("tokens: prompt=%d completion=%d total=%d estimated=%v finish=%s chunks=%d tool_calls=%d err=%v",
 			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
@@ -280,16 +245,13 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
 	}()
 
-	// stats (pw) получает исходный поток — токены и событие llm.tool_call
-	// отражают то, что реально сгенерила модель. client (w) получает поток
-	// с починенными голыми glob в tool_calls.
 	fixer := newSSEFixer(w, pw, flusher, span, fixBareGlob, start)
 	ttft, err := fixer.Run(resp.Body)
 
 	if err != nil {
 		if errors.Is(err, errClientWrite) {
 			log.Printf("write to client: %v", err)
-			cancel() // рвём апстрим — токены больше не сжигаем
+			cancel()
 		} else if errors.Is(err, context.Canceled) {
 			log.Printf("client disconnected, stream stopped")
 		} else {
@@ -300,11 +262,10 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		return
 	}
 
-	pw.Close() // корректное завершение
+	pw.Close()
 	applyUsage(span, statsCh, ttft)
 }
 
-// hopByHop — заголовки, описывающие само соединение; их нельзя пробрасывать насквозь.
 var hopByHop = map[string]bool{
 	"Connection":          true,
 	"Keep-Alive":          true,
@@ -325,7 +286,6 @@ func copyHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
-	// Заголовки, перечисленные в Connection, тоже hop-by-hop.
 	for _, value := range src.Values("Connection") {
 		for _, name := range strings.Split(value, ",") {
 			if name = strings.TrimSpace(name); name != "" {

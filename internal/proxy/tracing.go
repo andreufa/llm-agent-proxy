@@ -5,7 +5,6 @@ import (
 	"log"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -193,84 +192,4 @@ func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration)
 	case <-time.After(2 * time.Second):
 		log.Printf("applyUsage: timed out waiting for token stats — tool-call annotation skipped")
 	}
-}
-
-// firstDiffByte возвращает индекс первого различающегося байта.
-// Если тела совпали по всей длине короткого — возвращает длину короткого.
-func firstDiffByte(a, b []byte) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		if a[i] != b[i] {
-			return i
-		}
-	}
-	return n
-}
-
-// lastBodies — тело последнего запроса каждой сессии, чтобы следующий
-// ход можно было сравнить побайтово. Капа по размеру, чтобы карта не текла.
-var (
-	lastBodyMu sync.Mutex
-	lastBodies = map[string][]byte{}
-)
-
-// prefixDiff — результат побайтового сравнения с прошлым телом сессии.
-type prefixDiff struct {
-	First    bool   // это первый запрос сессии — сравнивать не с чем
-	Diverged int    // смещение первого различия
-	PrevLen  int    // длина прошлого тела
-	Context  string // кусок вокруг расхождения
-}
-
-func diffBodies(session string, body []byte) prefixDiff {
-	lastBodyMu.Lock()
-	prev, ok := lastBodies[session]
-	lastBodies[session] = body
-	if len(lastBodies) > 64 {
-		lastBodies = make(map[string][]byte)
-	}
-	lastBodyMu.Unlock()
-
-	if !ok {
-		return prefixDiff{First: true}
-	}
-
-	off := firstDiffByte(prev, body)
-	lo := off - 80
-	if lo < 0 {
-		lo = 0
-	}
-	hi := off + 120
-	if hi > len(body) {
-		hi = len(body)
-	}
-	return prefixDiff{
-		Diverged: off,
-		PrevLen:  len(prev),
-		Context:  string(body[lo:hi]),
-	}
-}
-
-// lastRawBody — тело предыдущего запроса (любой сессии). Диагностика:
-// показывает, что именно меняется между соседними ходами, когда findParent
-// упорно возвращает known=false. Сессия не важна — агент шлёт ходы подряд.
-var (
-	lastRawMu   sync.Mutex
-	lastRawBody []byte
-)
-
-// diffLastRequest сравнивает тело с телом предыдущего запроса. ok=false —
-// это первый запрос процесса, сравнивать не с чем.
-func diffLastRequest(body []byte) (prevLen, divergence int, ok bool) {
-	lastRawMu.Lock()
-	defer lastRawMu.Unlock()
-	prev := lastRawBody
-	lastRawBody = body
-	if prev == nil {
-		return 0, 0, false
-	}
-	return len(prev), firstDiffByte(prev, body), true
 }
