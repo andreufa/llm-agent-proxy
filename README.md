@@ -10,10 +10,36 @@
 
 ## Наблюдаемость
 
-- **OpenTelemetry → Phoenix.** Прокси экспортирует трейсы каждого запроса через OTLP/gRPC в локальный Phoenix (по умолчанию `localhost:4317`). В трейс попадают токены, TTFT, `finish_reason` и события tool-вызовов — запросы агента становятся структурой с историей, а не строчками в терминале. Отдельные OTel-метрики (counters/histograms) пока не подключены — под них зарезервирован `internal/proxy/metrics.go`.
+- **OpenTelemetry → Phoenix.** Прокси экспортирует трейсы каждого запроса через OTLP/gRPC в локальный Phoenix (по умолчанию `localhost:4317`). В трейс попадают токены, TTFT, `finish_reason` и события tool-вызовов — запросы агента становятся структурой с историей, а не строчками в терминале.
 - **promptfoo.** Eval-кейсы гоняются через тот же прокси (OpenAI-совместимый провайдер с кастомным `baseUrl`), поэтому корректность ответов и реальные токены с латентностью измеряются на одном и том же проводе.
+- **Prometheus.** Метрики интерсептора (запросы, длительность, TTFB, починки tool_calls) отдаются на `GET /metrics` без авторизации — подробности в разделе «Метрики Prometheus».
 
 Подробности склейки разговоров в один трейс — в разделе ниже; хронология отладки — в `docs/trace-correlation.md`.
+
+## Метрики Prometheus
+
+Метрики определены в `internal/metrics/metrics.go` и отдаются endpoint-ом `GET /metrics` (Prometheus text format) без авторизации. Это production-слой наблюдаемости за самим интерсептором, а не только за проходящим трафиком.
+
+- `proxy_requests_total{stream,status}` — counter, все запросы к `/v1/chat/completions`. `stream`: `true`/`false` (до разбора тела — `unknown`); `status`: `ok`, `bad_request` (тело не читается/не парсится), `build_error` (не собрался запрос к апстриму), `client_gone` (клиент отвалился), `upstream_error` (ошибка апстрима или чтения ответа).
+- `proxy_request_duration_seconds` — histogram, полное время обработки запроса хендлером (бакеты от 50 мс до 60 с).
+- `upstream_ttfb_seconds` — histogram, время до первого байта от апстрима (TTFB): для стрима — ttft из SSE-фиксера, для не-стрима — время до заголовков ответа.
+- `toolfix_repaired_total` — counter, число реально починенных голых glob в аргументах tool_calls. Инкрементится только при фактической замене (`*.js` → `./*.js`), а не при каждом прогоне правила — это метрика ценности интерсептора.
+
+Быстрая проверка, что метрики отдаются:
+
+```powershell
+curl.exe -s http://localhost:8080/metrics
+```
+
+Скрейп-таргет для Prometheus:
+
+```yaml
+scrape_configs:
+  - job_name: llm-agent-proxy
+    static_configs:
+      - targets: ['127.0.0.1:8080']
+    metrics_path: /metrics
+```
 
 ## Склейка разговоров в один трейс
 
@@ -180,7 +206,8 @@ curl.exe -N http://localhost:8080/v1/chat/completions -H "Content-Type: applicat
 
 - `POST /v1/chat/completions` — основной хендлер (стриминг, склейка трейсов, tool-события);
 - `GET /v1/models` — passthrough к апстриму (список моделей);
-- `GET /health` — возвращает `ok`.
+- `GET /health` — возвращает `ok`;
+- `GET /metrics` — метрики Prometheus (без авторизации).
 
 ## Подключение агента (Codewhale)
 
