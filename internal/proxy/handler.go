@@ -18,6 +18,7 @@ import (
 
 	"llm.agent.proxy/internal/config"
 	"llm.agent.proxy/internal/diag"
+	"llm.agent.proxy/internal/metrics"
 	"llm.agent.proxy/internal/token"
 )
 
@@ -35,9 +36,10 @@ type chatRequest struct {
 
 var conv = newCorrelator()
 
-// newUpstreamClient — общий http-клиент для проксирования. Общий Timeout
-// не ставим (стриминг может длиться минуты), ограничиваем только ожидание
-// заголовков апстрима.
+// errBuildRequest — не удалось сформировать исходящий запрос (маршрут, метод).
+// Хендлер отличает её от сетевых ошибок апстрима: 500 вместо 502.
+var errBuildRequest = errors.New("build upstream request")
+
 func newUpstreamClient(cfg *config.Config) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = cfg.ResponseHeaderTimeout
@@ -45,13 +47,41 @@ func newUpstreamClient(cfg *config.Config) *http.Client {
 }
 
 func NewHandler(cfg *config.Config) http.HandlerFunc {
-	// Клиент живёт столько же, сколько сервер: пул соединений, keep-alive.
 	client := newUpstreamClient(cfg)
+
+	forward := func(ctx context.Context, r *http.Request, body []byte) (*http.Response, error) {
+		upstreamURL := cfg.UpstreamURL + r.URL.Path
+		if r.URL.RawQuery != "" {
+			upstreamURL += "?" + r.URL.RawQuery
+		}
+
+		reqUp, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, bytes.NewReader(body))
+		if err != nil {
+			return nil, errors.Join(errBuildRequest, err)
+		}
+
+		reqUp.Header.Set("Content-Type", "application/json")
+		reqUp.Header.Set("Authorization", "Bearer "+cfg.APIKey)
+		reqUp.Header.Set("Accept", r.Header.Get("Accept"))
+
+		return client.Do(reqUp)
+	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+
+		// Метрики запроса: статус выставляется в каждой ветке выхода,
+		// defer инкрементит счётчик и мерит полное время хендлера.
+		status := "ok"
+		streamLabel := "unknown"
+		defer func() {
+			metrics.Requests.WithLabelValues(streamLabel, status).Inc()
+			metrics.RequestDuration.Observe(time.Since(start).Seconds())
+		}()
+
 		body, err := io.ReadAll(io.LimitReader(r.Body, (10<<20)+1))
 		if err != nil {
+			status = "bad_request"
 			http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -60,14 +90,15 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		// ОДИН разбор тела: теперь с явной обработкой ошибки.
+		// Один разбор тела: модель, флаг стрима и сообщения.
 		var req chatRequest
 		if err := json.Unmarshal(body, &req); err != nil {
+			status = "bad_request"
 			log.Printf("json unmarshal error: %v, body size=%d bytes", err, len(body))
 			http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
-
+		streamLabel = strconv.FormatBool(req.Stream)
 		model := req.Model
 		if model == "" {
 			model = cfg.Model
@@ -85,14 +116,18 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		}
 
 		// Склейка последовательных вызовов одного разговора: история
+		// следующего запроса содержит историю предыдущего, ищем префикс.
 		info, prefixLen, known := conv.findParent(req.Messages)
 		diag.LogPrefixCheck(info.session, info.step+1, known, prefixLen, info.parent.SpanID().String())
 
 		startCtx := reqCtx
 		if known {
+			// Продолжаем трейс прошлого вызова: все спаны лягут в одну ветку.
 			startCtx = trace.ContextWithSpanContext(reqCtx, info.parent)
 		}
 
+		// Спан на весь запрос. Имена атрибутов — OpenInference,
+		// их Phoenix показывает в панели LLM-спанов.
 		ctx, span := tracer.Start(startCtx, "chat.completions",
 			trace.WithAttributes(
 				attribute.String("llm.model_name", model),
@@ -100,7 +135,6 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			),
 		)
 		defer span.End()
-
 		if sc := span.SpanContext(); sc.HasTraceID() {
 			traceID := sc.TraceID().String()
 			if err := os.WriteFile(cfg.TraceIDFile, []byte(traceID), 0644); err != nil {
@@ -108,6 +142,8 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			}
 		}
 
+		// session.id: у корня — свой trace id, у детей — унаследованный.
+		// Phoenix сгруппирует все трейсы разговора на вкладке Sessions.
 		sessionID := info.session
 		if sessionID == "" {
 			sessionID = span.SpanContext().TraceID().String()
@@ -118,6 +154,8 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 		)
 		conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
 
+		// Побайтовый дифф с телом прошлого запроса этой сессии:
+		// показывает, ГДЕ именно история перестала совпадать байт в байт.
 		d := diag.DiffBodies(sessionID, body)
 		diag.LogByteDiff(sessionID, d.First, d.Diverged, d.PrevLen, d.Context)
 		if !d.First {
@@ -137,28 +175,22 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			annotateToolResults(span, req.Messages[prefixLen:], conv)
 		}
 
-		upstreamURL := cfg.UpstreamURL + r.URL.Path
-		if r.URL.RawQuery != "" {
-			upstreamURL += "?" + r.URL.RawQuery
-		}
-
-		reqUp, err := http.NewRequestWithContext(ctx, r.Method, upstreamURL, bytes.NewReader(body))
+		resp, err := forward(ctx, r, body)
 		if err != nil {
-			http.Error(w, "build request: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		reqUp.Header.Set("Content-Type", "application/json")
-		reqUp.Header.Set("Authorization", "Bearer "+cfg.APIKey)
-		reqUp.Header.Set("Accept", r.Header.Get("Accept"))
-
-		resp, err := client.Do(reqUp)
-		if err != nil {
+			if errors.Is(err, errBuildRequest) {
+				status = "build_error"
+				log.Printf("build upstream request: %v", err)
+				http.Error(w, "build request: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
 			if r.Context().Err() != nil {
+				status = "client_gone"
 				log.Printf("client disconnected, upstream request aborted")
 				return
 			}
+			status = "upstream_error"
 			log.Printf("upstream error: %v", err)
+			span.RecordError(err)
 			http.Error(w, "upstream unreachable", http.StatusBadGateway)
 			return
 		}
@@ -171,8 +203,14 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 			return
 		}
 
+		// Не-стрим: TTFB — время до заголовков апстрима.
+		metrics.UpstreamLatency.Observe(time.Since(start).Seconds())
+
+		// Не-стрим: ответ целиком. Читаем до отдачи заголовков, чтобы
+		// починка не разошлась с Content-Length.
 		respBody, err := io.ReadAll(resp.Body)
 		if err != nil {
+			status = "upstream_error"
 			log.Printf("read non-stream response: %v", err)
 			return
 		}
@@ -186,6 +224,8 @@ func NewHandler(cfg *config.Config) http.HandlerFunc {
 }
 
 // annotateToolResults аннотирует спан событиями llm.tool_result и маркерами
+// на основе новых сообщений (после найденного префикса). Рисуем событие на
+// текущем спане — оно попадёт в тот же трейс, что и исходный llm.tool_call.
 func annotateToolResults(span trace.Span, msgs []json.RawMessage, conv *correlator) {
 	callsByID := parseToolCallsByID(msgs)
 	var rejected []token.ToolCall
@@ -200,15 +240,20 @@ func annotateToolResults(span trace.Span, msgs []json.RawMessage, conv *correlat
 			attrs = append(attrs, attribute.String("tool.name", name))
 		}
 
+		// Маркеры считаются по полному содержимому, а не по обрезке.
 		markers := toolResultMarkers(name, tr.Content)
 		attrs = append(attrs, markers...)
 
 		span.AddEvent("llm.tool_result", trace.WithAttributes(attrs...))
 
+		// Дублируем маркеры на спан: фильтры Phoenix работают
+		// по атрибутам спанов, а не событий.
 		if len(markers) > 0 {
 			span.SetAttributes(markers...)
 		}
 
+		// Отвергнутые аргументы: связываем ошибку инструмента
+		// с исходным вызовом и помечаем его подозрительным.
 		if hasInvalidInput(tr.Content) {
 			if tc, ok := callsByID[tr.CallID]; ok {
 				rejected = append(rejected, tc)
@@ -222,12 +267,16 @@ func annotateToolResults(span trace.Span, msgs []json.RawMessage, conv *correlat
 }
 
 // streamResponse отдаёт SSE-поток агенту по мере поступления чанков.
+// cancel вызывается, если клиент ушёл — апстрим перестаёт генерировать.
 func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time, fixBareGlob bool) {
 	span := trace.SpanFromContext(ctx)
 
+	// Стрим может менять длину (починка tool_calls), поэтому Content-Length
+	// от апстрима непригоден — отдаём chunked, как и положено SSE.
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 
+	// Без Flusher ответ не пойдёт по SSE, но мы всё равно отдаём его целиком.
 	flusher, canFlush := w.(http.Flusher)
 	if !canFlush {
 		log.Printf("streaming not supported by ResponseWriter: flush disabled")
@@ -238,6 +287,8 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 	go func() {
 		collector := token.NewToolCallCollector()
 		usage, err := token.CountSSE(pr, collector)
+		// Читатель больше не нужен: закрываем, чтобы незакрытый писатель
+		// не заблокировал цикл, если апстрим шлёт байты после [DONE].
 		pr.Close()
 		log.Printf("tokens: prompt=%d completion=%d total=%d estimated=%v finish=%s chunks=%d tool_calls=%d err=%v",
 			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
@@ -245,13 +296,21 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
 	}()
 
+	// stats (pw) получает исходный поток — токены и событие llm.tool_call
+	// отражают то, что реально сгенерила модель. client (w) получает поток
+	// с починенными голыми glob в tool_calls.
 	fixer := newSSEFixer(w, pw, flusher, span, fixBareGlob, start)
 	ttft, err := fixer.Run(resp.Body)
+
+	// TTFB стрима: время до первого байта, посчитанное в фиксере.
+	if ttft > 0 {
+		metrics.UpstreamLatency.Observe(ttft.Seconds())
+	}
 
 	if err != nil {
 		if errors.Is(err, errClientWrite) {
 			log.Printf("write to client: %v", err)
-			cancel()
+			cancel() // рвём апстрим — токены больше не сжигаем
 		} else if errors.Is(err, context.Canceled) {
 			log.Printf("client disconnected, stream stopped")
 		} else {
@@ -262,10 +321,11 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		return
 	}
 
-	pw.Close()
+	pw.Close() // корректное завершение
 	applyUsage(span, statsCh, ttft)
 }
 
+// hopByHop — заголовки, описывающие само соединение; их нельзя пробрасывать насквозь.
 var hopByHop = map[string]bool{
 	"Connection":          true,
 	"Keep-Alive":          true,
@@ -286,6 +346,7 @@ func copyHeaders(dst, src http.Header) {
 			dst.Add(k, v)
 		}
 	}
+	// Заголовки, перечисленные в Connection, тоже hop-by-hop.
 	for _, value := range src.Values("Connection") {
 		for _, name := range strings.Split(value, ",") {
 			if name = strings.TrimSpace(name); name != "" {

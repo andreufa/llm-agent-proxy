@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"llm.agent.proxy/internal/metrics"
 	"llm.agent.proxy/internal/token"
 )
 
@@ -42,6 +43,7 @@ func annotateRepairedToolCalls(span trace.Span, toolName string, fixes []fixArg)
 	if len(fixes) == 0 {
 		return
 	}
+	metrics.ToolfixRepaired.Add(float64(len(fixes))) // только реальные починки
 	span.SetAttributes(attribute.Bool("agent.tool_call_repaired", true))
 	notes := make([]string, 0, len(fixes))
 	for _, f := range fixes {
