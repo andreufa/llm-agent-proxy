@@ -149,7 +149,7 @@ func fixNonStreamToolCalls(span trace.Span, body []byte, enabled bool) []byte {
 }
 
 // applyUsage дожидается счётчика токенов (недолго) и вешает атрибуты на спан.
-func applyUsage(span trace.Span, statsCh <-chan streamStats, ttft time.Duration) {
+func applyUsage(conv *correlator, span trace.Span, statsCh <-chan streamStats, ttft time.Duration) {
 	if ttft > 0 {
 		span.SetAttributes(attribute.Int("llm.ttft_ms", int(ttft.Milliseconds())))
 	}

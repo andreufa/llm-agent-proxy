@@ -38,7 +38,7 @@ data: [DONE]
 	// Эмулируем copyHeaders: апстрим прислал Content-Length.
 	w.Header().Set("Content-Length", "999999")
 
-	streamResponse(context.Background(), w, resp, func() {}, time.Now(), true)
+	streamResponse(context.Background(), w, resp, func() {}, time.Now(), newCorrelator(), true)
 
 	if got := w.Header().Get("Content-Length"); got != "" {
 		t.Errorf("Content-Length = %q, want removed (chunked SSE)", got)

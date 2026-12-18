@@ -36,9 +36,8 @@ func newFixGlobHandler(t *testing.T, upstreamURL string, fixBareGlob bool) http.
 		// TraceIDFile нужен, потому что хендлер пишет туда trace id.
 		TraceIDFile: filepath.Join(t.TempDir(), "trace_id.txt"),
 	}
-	// conv — глобальный коррелятор пакета: сбрасываем, чтобы тесты не
-	// склеивались друг с другом по совпадению одинаковых запросов.
-	conv = newCorrelator()
+	// NewHandler создаёт свежий коррелятор на каждый хендлер — тесты не
+	// склеиваются по совпадению одинаковых запросов.
 	return NewHandler(cfg)
 }
 
