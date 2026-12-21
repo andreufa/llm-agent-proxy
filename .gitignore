@@ -6,3 +6,7 @@ agent-proxy.exe
 check_trace
 last_trace_id.txt
 proxy_stderr.log
+
+# regenerable eval outputs; baselines are the deliberate exception
+evals/*.json
+!evals/*.baseline.json
