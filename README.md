@@ -255,9 +255,30 @@ Phoenix запущен, прокси экспортирует телеметри
 
 ```powershell
 .\check_trace\run_trace_loop.ps1
+```
 
 
 CodeWhale получит отчёт о валидации и предложит правки в коде прокси — без ручного разбора трейсов. Это служебные инструменты для этапа разработки и автоматизации отладки; в продакшн-сборке они не требуются.
+
+
+## Evals
+
+Набор promptfoo-оценок прокси: голые glob-маски в tool_call чинятся на обратном
+пути, валидные пути не искажаются. Базлайн: 30 PASS / 6 FAIL (FAIL — ожидаемые,
+у direct-провайдеров на провокации). Прогоны только с `--no-cache`, точка отсчёта
+— `evals/toolfix-glob.baseline.json`. Методика, грабли и хронология отладки:
+[docs/eval-toolfix-glob.md](docs/eval-toolfix-glob.md).
+
+Конфиги живут в `evals/`, каждый под свою задачу. Запуск — явным `-c`:
+
+```powershell
+promptfoo eval -c evals/toolfix-glob.yaml --repeat 3 --no-cache -o evals/toolfix-glob.baseline.json
+```
+
+Несколько конфигов/задач можно запускать вместе (promptfoo скомбинирует их в один
+прогон): `promptfoo eval -c evals/foo.yaml -c evals/bar.yaml`, либо разом всё —
+`promptfoo eval -c "evals/*.yaml"`. Подробности — в [evals/README.md](evals/README.md).
+
 
 
 This project is licensed under the MIT License. It allows free use, modification, and distribution, including in commercial products. See the LICENSE file for the full text.
