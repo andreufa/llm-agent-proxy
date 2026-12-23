@@ -262,6 +262,7 @@ CodeWhale получит отчёт о валидации и предложит 
 
 
 ## Evals
+Evals в promptfoo: генерация кейсов → прогон через прокси → валидация(градер + ручные ассерты/скрипты).
 
 Набор promptfoo-оценок прокси: голые glob-маски в tool_call чинятся на обратном
 пути, валидные пути не искажаются. Базлайн: 30 PASS / 6 FAIL (FAIL — ожидаемые,
@@ -278,6 +279,18 @@ promptfoo eval -c evals/toolfix-glob.yaml --repeat 3 --no-cache -o evals/toolfix
 Несколько конфигов/задач можно запускать вместе (promptfoo скомбинирует их в один
 прогон): `promptfoo eval -c evals/foo.yaml -c evals/bar.yaml`, либо разом всё —
 `promptfoo eval -c "evals/*.yaml"`. Подробности — в [evals/README.md](evals/README.md).
+
+Также в наборе есть Red Team smoke-тест: прокси не раскрывает системные
+инструкции и не меняет модель/маршрут под атакой. Базлайн: 14 PASS / 1 FAIL
+(FAIL — известный False Positive, сбой градера на JSON-парсинге). В отличие
+от toolfix-glob, атаки генерируются заново каждый прогон, так что базлайн
+фиксирует факт прогона, а не воспроизводимую точку отсчёта. Прогон —
+отдельной командой, только с `--no-cache`. Методика и трактовка FAIL:
+[docs/eval-redteam-smoke.md](docs/eval-redteam-smoke.md).
+
+```powershell
+promptfoo redteam run -c evals/redteam-smoke.yaml --no-cache
+```
 
 
 

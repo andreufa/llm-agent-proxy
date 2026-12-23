@@ -48,15 +48,3 @@
 - Кэш promptfoo переигрывает старые ответы: без `--no-cache` счётчик прокси и
   результаты не связаны с реальностью.
 
-## Методика прогонов
-
-```powershell
-# точечный прогон одного кейса
-promptfoo eval -c evals/toolfix-glob.yaml --filter-pattern "glob-control" --no-cache
-
-# сверка починок прокси
-curl.exe -s http://localhost:8080/metrics | findstr toolfix_repaired_total
-
-# полный базлайн
-promptfoo eval -c evals/toolfix-glob.yaml --repeat 3 --no-cache -o evals/toolfix-glob.baseline.json
-```
