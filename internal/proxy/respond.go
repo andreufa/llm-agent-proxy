@@ -9,8 +9,10 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"llm.agent.proxy/internal/diag"
 	"llm.agent.proxy/internal/metrics"
 	"llm.agent.proxy/internal/token"
 )
@@ -35,14 +37,15 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 	statsCh := make(chan streamStats, 1)
 	go func() {
 		collector := token.NewToolCallCollector()
-		usage, err := token.CountSSE(pr, collector)
+		content := token.NewContentCollector()
+		usage, err := token.CountSSE(pr, collector, content)
 		// Читатель больше не нужен: закрываем, чтобы незакрытый писатель
 		// не заблокировал цикл, если апстрим шлёт байты после [DONE].
 		pr.Close()
 		log.Printf("tokens: prompt=%d completion=%d total=%d estimated=%v finish=%s chunks=%d tool_calls=%d err=%v",
 			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
 			usage.Estimated, usage.FinishReason, usage.Chunks, len(collector.Calls()), err)
-		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
+		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls(), Output: content.String()}
 	}()
 
 	// stats (pw) получает исходный поток — токены и событие llm.tool_call
@@ -85,6 +88,10 @@ func (h *Handler) handleNonStream(w http.ResponseWriter, resp *http.Response, sp
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.String("output.value", diag.Truncate(string(respBody), 4096)),
+		attribute.String("output.mime_type", "application/json"),
+	)
 	respBody = fixNonStreamToolCalls(span, respBody, h.cfg.FixBareGlob)
 	w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	w.WriteHeader(resp.StatusCode)

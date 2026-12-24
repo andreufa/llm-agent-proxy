@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"llm.agent.proxy/internal/config"
@@ -95,6 +96,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, span := openSpan(startCtx, model, req.Stream)
 	defer span.End()
 	writeTraceID(span, h.cfg.TraceIDFile)
+	span.SetAttributes(
+		attribute.String("input.value", diag.Truncate(string(body), 4096)),
+		attribute.String("input.mime_type", "application/json"),
+	)
 
 	sessionID := applySessionAttrs(span, info)
 	h.conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)

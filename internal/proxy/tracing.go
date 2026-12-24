@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
+	"llm.agent.proxy/internal/diag"
 	"llm.agent.proxy/internal/metrics"
 	"llm.agent.proxy/internal/token"
 )
@@ -187,6 +188,12 @@ func applyUsage(conv *correlator, span trace.Span, statsCh <-chan streamStats, t
 			attribute.String("llm.finish_reason", s.FinishReason),
 			attribute.Int("llm.chunks", s.Chunks),
 		)
+		if s.Output != "" {
+			span.SetAttributes(
+				attribute.String("output.value", diag.Truncate(s.Output, 4096)),
+				attribute.String("output.mime_type", "text/plain"),
+			)
+		}
 		if s.PromptTokens > 0 {
 			span.SetAttributes(attribute.Int("llm.token_count.cache_hit_pct",
 				s.PromptCacheHitTokens*100/s.PromptTokens))

@@ -17,6 +17,7 @@ import (
 func openSpan(startCtx context.Context, model string, stream bool) (context.Context, trace.Span) {
 	return tracer.Start(startCtx, "chat.completions",
 		trace.WithAttributes(
+			attribute.String("openinference.span.kind", "LLM"),
 			attribute.String("llm.model_name", model),
 			attribute.Bool("llm.is_stream", stream),
 		),
