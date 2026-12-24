@@ -7,20 +7,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
-// TestStreamResponseDropsContentLength — регрессия: стрим меняет длину тела
-// (починка tool_calls), поэтому нельзя пробрасывать Content-Length апстрима.
-// Иначе клиент видит Content-Length, не совпадающий с фактическим телом.
+// TestStreamResponseDropsContentLength — стрим отдаётся chunked, поэтому
+// Content-Length апстрима нельзя пробрасывать клиенту.
 func TestStreamResponseDropsContentLength(t *testing.T) {
-	sse := `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
-
-data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"grep_files","arguments":"{\"include\":[\"*.js"}}]},"finish_reason":null}]}
-
-data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"]}"}}]},"finish_reason":null}]}
-
-data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+	sse := `data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}
 
 data: [DONE]
 
@@ -38,12 +30,12 @@ data: [DONE]
 	// Эмулируем copyHeaders: апстрим прислал Content-Length.
 	w.Header().Set("Content-Length", "999999")
 
-	streamResponse(context.Background(), w, resp, func() {}, time.Now(), newCorrelator(), true)
+	streamResponse(context.Background(), w, resp, func() {}, newCorrelator())
 
 	if got := w.Header().Get("Content-Length"); got != "" {
 		t.Errorf("Content-Length = %q, want removed (chunked SSE)", got)
 	}
-	if !strings.Contains(w.Body.String(), "./*.js") {
-		t.Errorf("fixed bare glob missing from client stream: %q", w.Body.String())
+	if !strings.Contains(w.Body.String(), "data: [DONE]") {
+		t.Errorf("client stream should pass through [DONE], got %q", w.Body.String())
 	}
 }

@@ -26,8 +26,6 @@ type Config struct {
 	APIKey string
 
 	// Model — имя модели по умолчанию, если клиент не передаёт её явно.
-	// Полезно для унификации тестов и eval‑прогонов через promptfoo,
-	// чтобы все запросы шли через одну и ту же модель.
 	Model string
 
 	// ResponseHeaderTimeout — таймаут ожидания заголовков ответа от апстрима.
@@ -37,27 +35,14 @@ type Config struct {
 	ResponseHeaderTimeout time.Duration
 
 	// PhoenixEndpoint — адрес OTLP‑коллектора Phoenix для экспорта OpenTelemetry.
-	// Формат: host:port, например localhost:4317. Если не указан, телеметрия
-	// не отправляется, но прокси продолжает работать. В Phoenix это поле
-	// используется для группировки трейсов и анализа ReAct‑циклов.
+	// Формат: host:port, например localhost:4317. Если коллектор недоступен,
+	// прокси продолжает работать без экспорта трейсов.
 	PhoenixEndpoint string
 
-	// TraceIDFile — путь к файлу, куда прокси пишет trace_id корневого спана
-	// после каждого запроса. Нужен для скриптов валидации (check_trace.ps1),
-	// которые читают этот ID и проверяют дерево спанов в Phoenix.
-	TraceIDFile string
-
-	// FixBareGlob — включает/отключает автоматическую починку «голых» glob‑путей
-	// в tool_calls (например, *.js → ./*.js). Критично для агентов, которые
-	// генерируют пути без явных префиксов: без этой правки инструменты
-	// (grep_files, find_files и т.п.) могут не найти файлы.
-	FixBareGlob bool
-
-	// ProxyAPIKey — внутренний ключ для проверки авторизации клиентов (Bearer).
-	// Если задан, прокси отклоняет запросы без корректного Authorization: Bearer <key>.
-	// Это защищает от случайного использования прокси из других машин в сети
-	// и от несанкционированного расхода токенов апстрима.
-	ProxyAPIKey string
+	// StitchTraces — включает склейку ходов ReAct-цикла в один трейс:
+	// следующий запрос продолжает трейс предыдущего (дочерний спан).
+	// По умолчанию выключено — каждый запрос остаётся отдельным корневым трейсом.
+	StitchTraces bool
 }
 
 func Load() (*Config, error) {
@@ -72,9 +57,7 @@ func Load() (*Config, error) {
 		Model:                 getEnv("MODEL", "deepseek-chat"),
 		ResponseHeaderTimeout: 10 * time.Minute, // апстрим может долго думать до первых байт
 		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
-		TraceIDFile:           getEnv("TRACE_ID_FILE", "./check_trace/last_trace_id.txt"),
-		FixBareGlob:           getBoolEnv("FIX_BARE_GLOB", true),
-		ProxyAPIKey:           getEnv("PROXY_API_KEY", ""),
+		StitchTraces:          getBoolEnv("STITCH_TRACES", false),
 	}
 
 	if cfg.APIKey == "" {

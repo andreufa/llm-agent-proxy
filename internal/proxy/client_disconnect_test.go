@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -46,9 +45,7 @@ func TestStreamClientDisconnectCancelsUpstream(t *testing.T) {
 		UpstreamURL:           upstream.URL,
 		APIKey:                "test-key",
 		Model:                 "test-model",
-		FixBareGlob:           false,
 		ResponseHeaderTimeout: 2 * time.Second,
-		TraceIDFile:           filepath.Join(t.TempDir(), "traceid"),
 	}
 
 	proxy := httptest.NewServer(NewHandler(cfg))

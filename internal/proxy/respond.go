@@ -11,17 +11,15 @@ import (
 
 	"go.opentelemetry.io/otel/trace"
 
-	"llm.agent.proxy/internal/metrics"
 	"llm.agent.proxy/internal/token"
 )
 
-// streamResponse отдаёт SSE-поток агенту по мере поступления чанков.
+// streamResponse отдаёт SSE-поток агенту по мере поступления чанков,
+// параллельно считая токены и tool_calls для аннотации спана.
 // cancel вызывается, если клиент ушёл — апстрим перестаёт генерировать.
-func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, start time.Time, conv *correlator, fixBareGlob bool) {
+func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, cancel context.CancelFunc, conv *correlator) {
 	span := trace.SpanFromContext(ctx)
 
-	// Стрим может менять длину (починка tool_calls), поэтому Content-Length
-	// от апстрима непригоден — отдаём chunked, как и положено SSE.
 	w.Header().Del("Content-Length")
 	w.WriteHeader(resp.StatusCode)
 
@@ -45,29 +43,47 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
 	}()
 
-	// stats (pw) получает исходный поток — токены и событие llm.tool_call
-	// отражают то, что реально сгенерила модель. client (w) получает поток
-	// с починенными голыми glob в tool_calls.
-	fixer := newSSEFixer(w, pw, flusher, span, fixBareGlob, start)
-	ttft, err := fixer.Run(resp.Body)
+	buf := make([]byte, 32*1024)
+	start := time.Now()
+	var ttft time.Duration
 
-	// TTFB стрима: время до первого байта, посчитанное в фиксере.
-	if ttft > 0 {
-		metrics.UpstreamLatency.Observe(ttft.Seconds())
-	}
-
-	if err != nil {
-		if errors.Is(err, errClientWrite) {
-			log.Printf("write to client: %v", err)
-			cancel() // рвём апстрим — токены больше не сжигаем
-		} else if errors.Is(err, context.Canceled) {
-			log.Printf("client disconnected, stream stopped")
-		} else {
-			log.Printf("read upstream: %v", err)
+	// Пишем каждый чанк клиенту и счётчику токенов; на первой записи
+	// фиксируем TTFT. Ошибка записи клиенту рвёт апстрим.
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if ttft == 0 {
+				ttft = time.Since(start)
+			}
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				pw.CloseWithError(werr)
+				cancel()
+				applyUsage(conv, span, statsCh, ttft)
+				return
+			}
+			if canFlush {
+				flusher.Flush()
+			}
+			if _, werr := pw.Write(buf[:n]); werr != nil && !errors.Is(werr, io.ErrClosedPipe) {
+				pw.CloseWithError(werr)
+				cancel()
+				applyUsage(conv, span, statsCh, ttft)
+				return
+			}
 		}
-		pw.CloseWithError(err)
-		applyUsage(conv, span, statsCh, ttft)
-		return
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				log.Printf("client disconnected, stream stopped")
+			} else {
+				log.Printf("read upstream: %v", err)
+			}
+			pw.CloseWithError(err)
+			applyUsage(conv, span, statsCh, ttft)
+			return
+		}
 	}
 
 	pw.Close() // корректное завершение
@@ -75,17 +91,12 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 }
 
 // handleNonStream отдаёт не-стримовый ответ целиком. Читаем до отдачи
-// заголовков, чтобы починка не разошлась с Content-Length. Возвращает
-// ошибку чтения тела — вызывающий выставит статус upstream_error.
-func (h *Handler) handleNonStream(w http.ResponseWriter, resp *http.Response, span trace.Span, start time.Time) error {
-	// Не-стрим: TTFB — время до заголовков апстрима.
-	metrics.UpstreamLatency.Observe(time.Since(start).Seconds())
-
+// заголовков, чтобы Content-Length совпал с телом.
+func (h *Handler) handleNonStream(w http.ResponseWriter, resp *http.Response) error {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
-	respBody = fixNonStreamToolCalls(span, respBody, h.cfg.FixBareGlob)
 	w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(respBody); err != nil {

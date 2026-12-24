@@ -24,8 +24,8 @@ func TestGetBoolEnv(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Setenv("FIX_BARE_GLOB", c.val)
-			if got := getBoolEnv("FIX_BARE_GLOB", c.def); got != c.want {
+			t.Setenv("STITCH_TRACES", c.val)
+			if got := getBoolEnv("STITCH_TRACES", c.def); got != c.want {
 				t.Errorf("getBoolEnv(%q, %v) = %v, want %v", c.val, c.def, got, c.want)
 			}
 		})

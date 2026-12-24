@@ -6,15 +6,11 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
-	"time"
 
 	"go.opentelemetry.io/otel/trace"
 
 	"llm.agent.proxy/internal/config"
-	"llm.agent.proxy/internal/diag"
-	"llm.agent.proxy/internal/metrics"
 )
 
 // Handler — хендлер POST /v1/chat/completions. Зависимости (апстрим,
@@ -34,20 +30,8 @@ func NewHandler(cfg *config.Config) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-
-	// Метрики запроса: статус выставляется в каждой ветке выхода,
-	// defer инкрементит счётчик и мерит полное время хендлера.
-	status := "ok"
-	streamLabel := "unknown"
-	defer func() {
-		metrics.Requests.WithLabelValues(streamLabel, status).Inc()
-		metrics.RequestDuration.Observe(time.Since(start).Seconds())
-	}()
-
 	body, err := io.ReadAll(io.LimitReader(r.Body, (10<<20)+1))
 	if err != nil {
-		status = "bad_request"
 		http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -59,32 +43,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Один разбор тела: модель, флаг стрима и сообщения.
 	req, err := parseChatRequest(body)
 	if err != nil {
-		status = "bad_request"
 		log.Printf("json unmarshal error: %v, body size=%d bytes", err, len(body))
 		http.Error(w, "invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	streamLabel = strconv.FormatBool(req.Stream)
 	model := req.Model
 	if model == "" {
 		model = h.cfg.Model
 	}
 	log.Printf("request: model=%s stream=%v (%d bytes)", model, req.Stream, len(body))
 
-	// Диагностика: где текущий запрос расходится с предыдущим (любой сессии).
-	if prevLen, idx, ok := diag.DiffLastRequest(body); ok {
-		diag.LogXDiff(prevLen, idx, len(body), diag.ContextAround(body, idx))
-	}
-
-	// Диагностика: какое сообщение расходится после канонизации.
-	if mi, prevRaw, curRaw, ok := diffCanonicalMessages(req.Messages); ok {
-		diag.LogCanonicalDiff(mi, len(req.Messages), canonicalMessage(prevRaw), canonicalMessage(curRaw))
-	}
-
 	// Склейка последовательных вызовов одного разговора: история
 	// следующего запроса содержит историю предыдущего, ищем префикс.
-	info, prefixLen, known := h.conv.findParent(req.Messages)
-	diag.LogPrefixCheck(info.session, info.step+1, known, prefixLen, info.parent.SpanID().String())
+	// Если StitchTraces выключен — каждый запрос остаётся отдельным трейсом.
+	var info callInfo
+	prefixLen := 0
+	known := false
+	if h.cfg.StitchTraces {
+		info, prefixLen, known = h.conv.findParent(req.Messages)
+	}
 
 	startCtx := reqCtx
 	if known {
@@ -94,32 +71,34 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, span := openSpan(startCtx, model, req.Stream)
 	defer span.End()
-	writeTraceID(span, h.cfg.TraceIDFile)
 
 	sessionID := applySessionAttrs(span, info)
-	h.conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
 
-	recordPrefixDivergence(span, sessionID, body)
-
-	// Tool-ответы из истории: аннотации вынесены в annotateToolResults.
-	if known {
-		annotateToolResults(span, req.Messages[prefixLen:], h.conv)
+	if h.cfg.StitchTraces {
+		h.conv.store(req.Messages, span.SpanContext(), sessionID, info.step+1)
+		if known {
+			log.Printf("[correlator] session=%s step=%d prefix=%d parent=%s",
+				sessionID, info.step+1, prefixLen, info.parent.SpanID().String())
+			// Tool-ответы из истории: аннотации вынесены в annotateToolResults.
+			annotateToolResults(span, req.Messages[prefixLen:], h.conv)
+		} else {
+			log.Printf("[correlator] session=%s step=1 new trace", sessionID)
+		}
+	} else {
+		log.Printf("[correlator] disabled — session=%s step=1 new trace", sessionID)
 	}
 
 	resp, err := h.upstream.forward(ctx, r, body)
 	if err != nil {
 		if errors.Is(err, errBuildRequest) {
-			status = "build_error"
 			log.Printf("build upstream request: %v", err)
 			http.Error(w, "build request: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		if r.Context().Err() != nil {
-			status = "client_gone"
 			log.Printf("client disconnected, upstream request aborted")
 			return
 		}
-		status = "upstream_error"
 		log.Printf("upstream error: %v", err)
 		span.RecordError(err)
 		http.Error(w, "upstream unreachable", http.StatusBadGateway)
@@ -130,12 +109,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyHeaders(w.Header(), resp.Header)
 
 	if strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		streamResponse(ctx, w, resp, cancel, start, h.conv, h.cfg.FixBareGlob)
+		streamResponse(ctx, w, resp, cancel, h.conv)
 		return
 	}
 
-	if err := h.handleNonStream(w, resp, span, start); err != nil {
-		status = "upstream_error"
+	if err := h.handleNonStream(w, resp); err != nil {
 		log.Printf("read non-stream response: %v", err)
 	}
 }

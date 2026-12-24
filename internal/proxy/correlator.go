@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -209,34 +208,4 @@ func isEmptyMessage(canon []byte) bool {
 	}
 	_, ok := m["role"]
 	return ok
-}
-
-// lastCanonicalMsgs — сырые сообщения предыдущего запроса (для диагностики,
-// какое именно сообщение расходится после канонизации).
-var (
-	lastMsgsMu sync.Mutex
-	lastMsgs   []json.RawMessage
-)
-
-// diffCanonicalMessages возвращает индекс первого сообщения, чья каноническая
-// форма расходится с прошлым запросом, и сырые тела обоих сообщений.
-// ok=false — первый запрос процесса или все общие сообщения совпали.
-func diffCanonicalMessages(msgs []json.RawMessage) (idx int, prevRaw, curRaw []byte, ok bool) {
-	lastMsgsMu.Lock()
-	defer lastMsgsMu.Unlock()
-	prev := lastMsgs
-	lastMsgs = msgs
-	if prev == nil {
-		return 0, nil, nil, false
-	}
-	n := len(prev)
-	if len(msgs) < n {
-		n = len(msgs)
-	}
-	for i := 0; i < n; i++ {
-		if !bytes.Equal(canonicalMessage(prev[i]), canonicalMessage(msgs[i])) {
-			return i, prev[i], msgs[i], true
-		}
-	}
-	return n, nil, nil, false
 }
