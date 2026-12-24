@@ -3,3 +3,5 @@
 .log
 .codewhale/
 .habr/
+# временный trace_id, который пишет прокси для check_trace.ps1
+last_trace_id.txt

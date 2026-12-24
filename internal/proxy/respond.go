@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"llm.agent.proxy/internal/token"
@@ -33,14 +34,15 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 	statsCh := make(chan streamStats, 1)
 	go func() {
 		collector := token.NewToolCallCollector()
-		usage, err := token.CountSSE(pr, collector)
+		content := token.NewContentCollector()
+		usage, err := token.CountSSE(pr, collector, content)
 		// Читатель больше не нужен: закрываем, чтобы незакрытый писатель
 		// не заблокировал цикл, если апстрим шлёт байты после [DONE].
 		pr.Close()
 		log.Printf("tokens: prompt=%d completion=%d total=%d estimated=%v finish=%s chunks=%d tool_calls=%d err=%v",
 			usage.PromptTokens, usage.CompletionTokens, usage.TotalTokens,
 			usage.Estimated, usage.FinishReason, usage.Chunks, len(collector.Calls()), err)
-		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls()}
+		statsCh <- streamStats{Usage: usage, ToolCalls: collector.Calls(), Output: content.String()}
 	}()
 
 	buf := make([]byte, 32*1024)
@@ -91,12 +93,17 @@ func streamResponse(ctx context.Context, w http.ResponseWriter, resp *http.Respo
 }
 
 // handleNonStream отдаёт не-стримовый ответ целиком. Читаем до отдачи
-// заголовков, чтобы Content-Length совпал с телом.
-func (h *Handler) handleNonStream(w http.ResponseWriter, resp *http.Response) error {
+// заголовков, чтобы Content-Length совпал с телом, и параллельно кладём
+// тело ответа в output.value спана.
+func (h *Handler) handleNonStream(w http.ResponseWriter, resp *http.Response, span trace.Span) error {
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return err
 	}
+	span.SetAttributes(
+		attribute.String("output.value", truncate(string(respBody), 4096)),
+		attribute.String("output.mime_type", "application/json"),
+	)
 	w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(respBody); err != nil {

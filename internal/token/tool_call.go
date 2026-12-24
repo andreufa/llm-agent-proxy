@@ -1,5 +1,7 @@
 package token
 
+import "strings"
+
 // ToolCall — вызов инструмента, собранный из стриминговых дельт.
 type ToolCall struct {
 	Index     int    `json:"index"`
@@ -46,4 +48,27 @@ func (c *ToolCallCollector) Calls() []ToolCall {
 		out = append(out, *c.calls[i])
 	}
 	return out
+}
+
+// ContentCollector накапливает текст ответа (delta.content) из SSE-потока —
+// для атрибута output.value спана. Обрезка делается на чтении, здесь просто
+// копим, поэтому память растёт вместе с ответом.
+type ContentCollector struct {
+	buf strings.Builder
+}
+
+func NewContentCollector() *ContentCollector {
+	return &ContentCollector{}
+}
+
+// Feed досыпает контент очередного чанка в накопитель.
+func (c *ContentCollector) Feed(ch *sseChunk) {
+	for _, choice := range ch.Choices {
+		c.buf.WriteString(choice.Delta.Content)
+	}
+}
+
+// String возвращает накопленный текст ответа.
+func (c *ContentCollector) String() string {
+	return c.buf.String()
 }

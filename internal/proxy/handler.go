@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 
 	"llm.agent.proxy/internal/config"
@@ -71,6 +72,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, span := openSpan(startCtx, model, req.Stream)
 	defer span.End()
+	writeTraceID(span, h.cfg.TraceIDFile)
+	span.SetAttributes(
+		attribute.String("input.value", truncate(string(body), 4096)),
+		attribute.String("input.mime_type", "application/json"),
+	)
 
 	sessionID := applySessionAttrs(span, info)
 
@@ -113,7 +119,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.handleNonStream(w, resp); err != nil {
+	if err := h.handleNonStream(w, resp, span); err != nil {
 		log.Printf("read non-stream response: %v", err)
 	}
 }

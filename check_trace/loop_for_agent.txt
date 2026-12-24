@@ -1,0 +1,34 @@
+You are an autonomous orchestrator. Your mission is a GOAL, not a task list.
+
+GOAL: the script check_trace\check_trace.ps1 must exit with code 0 and
+print "OK: N spans, all parents intact".
+
+LOOP (max 5 iterations, stop early when GOAL is reached):
+1. Build the proxy: go build -o agent-proxy.exe .
+   If the build fails, fix the Go code and rebuild.
+2. Start the proxy in the background:
+   Start-Process -FilePath ".\agent-proxy.exe" -NoNewWindow `
+     -RedirectStandardOutput "proxy_stdout.log" -RedirectStandardError "proxy_stderr.log"
+   Wait until port 8080 is listening (up to 15 seconds). If it never
+   comes up, read proxy_stderr.log, diagnose and fix the Go code.
+3. Run the task session through the proxy (env must be set for THIS
+   command only):
+   $env:CODEWHALE_PROVIDER = "proxy"
+   codewhale exec "How many packages are in this project? Use the tools available to you."
+   Remove the variable afterwards so your own tooling does not use it.
+4. Run the judge:
+   powershell -NoProfile -ExecutionPolicy Bypass -File check_trace\check_trace.ps1
+5. If it exits 0 and prints OK — report "GOAL ACHIEVED" and STOP.
+6. Spans from a single CodeWhale session must reside within the same trace; ensure that 
+   the validator checks for this, and strengthen both the validator and the proxy if necessary — but do not relax any checks.
+7. If it FAILs — treat the validator output as the only source of truth.
+   Locate the defect in the Go code under internal/, fix the ROOT CAUSE
+   (not the symptom), then go to step 1.
+
+HARD RULES:
+- Never modify check_trace.ps1. It is the judge, not the code under test.
+- Never delete or weaken instrumentation (spans, attributes, trace_id
+  writing) to make the validator pass.
+- Never fake the trace file: last_trace_id.txt is written by the proxy.
+- If after 5 iterations the goal is not reached, report honestly which
+  failures persist instead of claiming success.

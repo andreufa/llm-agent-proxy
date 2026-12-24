@@ -43,6 +43,10 @@ type Config struct {
 	// следующий запрос продолжает трейс предыдущего (дочерний спан).
 	// По умолчанию выключено — каждый запрос остаётся отдельным корневым трейсом.
 	StitchTraces bool
+
+	// TraceIDFile — путь к файлу, куда прокси пишет trace_id корневого спана
+	// после каждого запроса. Нужен скрипту валидации check_trace.ps1.
+	TraceIDFile string
 }
 
 func Load() (*Config, error) {
@@ -58,6 +62,7 @@ func Load() (*Config, error) {
 		ResponseHeaderTimeout: 10 * time.Minute, // апстрим может долго думать до первых байт
 		PhoenixEndpoint:       getEnv("PHOENIX_ENDPOINT", "localhost:4317"),
 		StitchTraces:          getBoolEnv("STITCH_TRACES", false),
+		TraceIDFile:           getEnv("TRACE_ID_FILE", "./last_trace_id.txt"),
 	}
 
 	if cfg.APIKey == "" {
