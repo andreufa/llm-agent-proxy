@@ -28,3 +28,18 @@ func parseChatRequest(body []byte) (chatRequest, error) {
 	err := json.Unmarshal(body, &req)
 	return req, err
 }
+
+// encodeMessages сериализует срез сообщений в компактный JSON для input.value.
+// json.RawMessage при маршалинге отдаётся как готовый JSON, поэтому получается
+// валидный массив без повторного парсинга. Пустой результат — признак ошибки,
+// чтобы вызывающий мог откатиться на сырое тело запроса.
+func encodeMessages(msgs []json.RawMessage) string {
+	if len(msgs) == 0 {
+		return "[]" // nil-срез json.Marshal отдал бы как null
+	}
+	b, err := json.Marshal(msgs)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}

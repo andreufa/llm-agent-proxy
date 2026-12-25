@@ -96,8 +96,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, span := openSpan(startCtx, model, req.Stream)
 	defer span.End()
 	writeTraceID(span, h.cfg.TraceIDFile)
+	// input.value — только новые сообщения после найденного префикса:
+	// при склейке это «что изменилось за ход», при новом трейсе (prefixLen=0)
+	// — полная история, как раньше.
+	inputValue := string(body)
+	if prefixLen > 0 {
+		if d := encodeMessages(req.Messages[prefixLen:]); d != "" {
+			inputValue = d
+		}
+	}
 	span.SetAttributes(
-		attribute.String("input.value", diag.Truncate(string(body), 4096)),
+		attribute.String("input.value", diag.Truncate(inputValue, 4096)),
 		attribute.String("input.mime_type", "application/json"),
 	)
 
